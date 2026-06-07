@@ -1,0 +1,740 @@
+# =============================================================================
+# Coming Soon Tracker — Shiny (bslib) app
+# INDOT-themed companion to the Indiana NEVI Dashboard. Design language adopted
+# from NEVI_National_Dashboard. SQLite-backed shared tracking + live PlugShare
+# auto-update (scrapes each location ID's og:title to detect status changes).
+# =============================================================================
+library(shiny)
+library(bslib)
+library(bsicons)
+library(leaflet)
+library(DT)
+library(dplyr)
+library(DBI)
+library(RSQLite)
+library(maps)
+suppressWarnings(suppressMessages(if (requireNamespace("sf", quietly = TRUE)) library(sf)))
+library(httr2)
+library(htmltools)
+suppressWarnings(library(shinycssloaders))
+
+# ---- file resolution + DB ---------------------------------------------------
+find_file <- function(name) {
+  for (p in c(file.path("..", name), name, file.path("data", name)))
+    if (file.exists(p)) return(p)
+  stop(paste("Required file not found:", name))
+}
+if (!dir.exists("data")) dir.create("data")
+DB_PATH <- Sys.getenv("TRACKER_DB", file.path("data", "tracker_store.sqlite"))
+
+INDOT <- list(navy = "#002F6C", navy_dark = "#001A40", gold = "#FFC72C",
+              green = "#2E7D32", teal = "#17A2B8", red = "#DC3545", gray = "#787878",
+              amber = "#E8910C")
+
+slugify <- function(x) tolower(gsub("(^-|-$)", "", gsub("[^A-Za-z0-9]+", "-", trimws(x))))
+
+# ---- base data from master + verifications ----------------------------------
+build_base <- function() {
+  e <- new.env(); sys.source(find_file("verifications.R"), envir = e)
+  VERIF <- e$VERIF; verif_idx <- e$verif_idx
+  raw <- read.csv(find_file("master_Data.csv"), stringsAsFactors = FALSE, fileEncoding = "latin1")
+  md <- raw
+  names(md)[names(md) == "NEVI_creditable"]       <- "nevi_creditable"
+  names(md)[names(md) == "Coming_Soon_Status"]    <- "coming_soon_status"
+  names(md)[names(md) == "PlugShare_Operational"] <- "plugshare_operational"
+  names(md) <- tolower(names(md))
+  if (!"plugshare_operational" %in% names(md)) md$plugshare_operational <- NA
+  cr <- function(x) toupper(trimws(as.character(x)))
+  md$data_source <- dplyr::case_when(
+    !is.na(md$plugshare_operational) & cr(md$plugshare_operational) == "YES" ~ "Other_Operational_ComingSoon",
+    !is.na(md$nevi_creditable) & cr(md$nevi_creditable) == "Y" ~ "NEVI_Creditable_Stations",
+    (!is.na(md$nevi_creditable) & cr(md$nevi_creditable) == "TBD") &
+      (!is.na(md$status) & grepl("Coming Soon", md$status, ignore.case = TRUE)) ~ "Coming_Soon",
+    !is.na(md$network) & grepl("Tesla", md$network, ignore.case = TRUE) ~ "Tesla_Supercharger",
+    (!is.na(md$nevi_creditable) & cr(md$nevi_creditable) == "TBD") |
+      (!is.na(md$status) & grepl("Coming Soon", md$status, ignore.case = TRUE)) ~ "Coming_Soon",
+    !is.na(md$nevi_creditable) & cr(md$nevi_creditable) == "N" ~ "Other_Operational",
+    TRUE ~ "Other_Operational")
+  cs <- md %>% filter(state %in% c("IN","IL","KY","MI","OH"),
+                      data_source %in% c("Coming_Soon","Other_Operational_ComingSoon"))
+  gv <- function(vi, col) if (!is.na(vi)) VERIF[[col]][vi] else ""
+  do.call(rbind, lapply(seq_len(nrow(cs)), function(i) {
+    a <- cs$address[i]; vi <- verif_idx(a); vid <- gv(vi, "id")
+    data.frame(
+      station_id = slugify(a), station_name = cs$station_name[i], address = a, state = cs$state[i],
+      lat = suppressWarnings(as.numeric(cs$latitude[i])), lon = suppressWarnings(as.numeric(cs$longitude[i])),
+      location_id = vid,
+      plugshare_url = if (vid != "") paste0("https://www.plugshare.com/location/", vid) else "",
+      ps_status = gv(vi, "status"), operational = gv(vi, "operational"),
+      network = ifelse(is.na(cs$network[i]) || cs$network[i] == "", gv(vi, "network"), cs$network[i]),
+      plugs = gv(vi, "plugs"), chargers = gv(vi, "chargers"), notes = gv(vi, "notes"),
+      verified = if (!is.na(vi)) "Yes" else "", stringsAsFactors = FALSE)
+  }))
+}
+BASE <- build_base()
+
+# ---- SQLite store -----------------------------------------------------------
+EDIT_FIELDS <- c("ps_status","operational","network","plugs","chargers","notes","verified")
+init_db <- function(base) {
+  con <- dbConnect(SQLite(), DB_PATH); on.exit(dbDisconnect(con))
+  if (!dbExistsTable(con, "tracking")) {
+    seed <- base[, c("station_id", EDIT_FIELDS)]
+    seed$verified_date <- ifelse(seed$verified == "Yes", "2026-06-05", "")
+    seed$updated_at <- ""; seed$last_checked <- ""
+    seed$review_flag <- ""; seed$review_at <- ""   # "" = none, "candidate" = needs human review
+    dbWriteTable(con, "tracking", seed)
+  } else {
+    flds <- dbListFields(con, "tracking")
+    if (!"last_checked" %in% flds)
+      dbExecute(con, "ALTER TABLE tracking ADD COLUMN last_checked TEXT DEFAULT ''")
+    if (!"review_flag" %in% flds)
+      dbExecute(con, "ALTER TABLE tracking ADD COLUMN review_flag TEXT DEFAULT ''")
+    if (!"review_at" %in% flds)
+      dbExecute(con, "ALTER TABLE tracking ADD COLUMN review_at TEXT DEFAULT ''")
+    have <- dbGetQuery(con, "SELECT station_id FROM tracking")$station_id
+    new <- base[!base$station_id %in% have, ]
+    if (nrow(new) > 0) {
+      add <- new[, c("station_id", EDIT_FIELDS)]
+      add$verified_date <- ifelse(add$verified == "Yes", "2026-06-05", "")
+      add$updated_at <- ""; add$last_checked <- ""
+      add$review_flag <- ""; add$review_at <- ""
+      dbAppendTable(con, "tracking", add)
+    }
+  }
+}
+init_db(BASE)
+read_tracking <- function() {
+  con <- dbConnect(SQLite(), DB_PATH); on.exit(dbDisconnect(con)); dbReadTable(con, "tracking")
+}
+update_cell <- function(id, field, value) {
+  if (!field %in% EDIT_FIELDS) return(invisible())
+  con <- dbConnect(SQLite(), DB_PATH); on.exit(dbDisconnect(con))
+  dbExecute(con, sprintf("UPDATE tracking SET %s = ?, updated_at = ? WHERE station_id = ?", field),
+            params = list(value, as.character(Sys.time()), id))
+}
+update_status <- function(id, ps_status, operational) {
+  con <- dbConnect(SQLite(), DB_PATH); on.exit(dbDisconnect(con))
+  dbExecute(con, "UPDATE tracking SET ps_status=?, operational=?, last_checked=?, updated_at=? WHERE station_id=?",
+            params = list(ps_status, operational, as.character(Sys.time()),
+                          as.character(Sys.time()), id))
+}
+touch_checked <- function(id) {
+  con <- dbConnect(SQLite(), DB_PATH); on.exit(dbDisconnect(con))
+  dbExecute(con, "UPDATE tracking SET last_checked=? WHERE station_id=?",
+            params = list(as.character(Sys.time()), id))
+}
+# Raise a review flag (a candidate found by the checker) — does NOT change status.
+flag_review <- function(id) {
+  con <- dbConnect(SQLite(), DB_PATH); on.exit(dbDisconnect(con))
+  dbExecute(con, "UPDATE tracking SET review_flag='candidate', review_at=?, last_checked=? WHERE station_id=?",
+            params = list(as.character(Sys.time()), as.character(Sys.time()), id))
+}
+# Clear a review flag without changing status (a "Dismiss" / "still coming soon").
+clear_review <- function(id) {
+  con <- dbConnect(SQLite(), DB_PATH); on.exit(dbDisconnect(con))
+  dbExecute(con, "UPDATE tracking SET review_flag='', review_at='', updated_at=? WHERE station_id=?",
+            params = list(as.character(Sys.time()), id))
+}
+# A human confirms the station is live: set Operational AND clear the flag.
+confirm_operational <- function(id) {
+  con <- dbConnect(SQLite(), DB_PATH); on.exit(dbDisconnect(con))
+  dbExecute(con, "UPDATE tracking SET ps_status='Operational (confirmed)', operational='Yes',
+                  review_flag='', review_at='', last_checked=?, updated_at=? WHERE station_id=?",
+            params = list(as.character(Sys.time()), as.character(Sys.time()), id))
+}
+
+# ---- PlugShare status reader ------------------------------------------------
+# The authoritative fields (coming_soon / "status":"OPERATIONAL") live behind
+# PlugShare's authenticated JSON API (401 without a paid key), so they are NOT in
+# the public HTML. We therefore read the public page's og:title and classify
+# CONSERVATIVELY into three outcomes:
+#   "coming_soon"  - title clearly still says "(Coming Soon)"          -> no change
+#   "candidate"    - a SPECIFIC station title with NO "Coming Soon"     -> FLAG for human review
+#   "inconclusive" - generic/blank title or fetch failed               -> ignore (this is what
+#                    caused the Wawa false-positive: PlugShare sometimes serves the generic
+#                    homepage title, which the old code misread as "operational")
+# A candidate is NEVER auto-promoted; a person confirms it on PlugShare first.
+PS_GENERIC_TITLE <- "(?i)find a place to charge|ev charging station map|^plugshare\\s*$|^plugshare\\s*-\\s*find"
+
+scrape_plugshare_status <- function(id) {
+  if (is.na(id) || id == "") return(list(ok = FALSE, outcome = "inconclusive"))
+  url <- paste0("https://www.plugshare.com/location/", id)
+  res <- tryCatch(
+    httr2::req_perform(httr2::req_timeout(
+      httr2::req_user_agent(httr2::request(url),
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36"), 25)),
+    error = function(e) NULL)
+  if (is.null(res) || httr2::resp_status(res) != 200)
+    return(list(ok = FALSE, outcome = "inconclusive", title = ""))
+  html <- httr2::resp_body_string(res)
+  m <- regmatches(html, regexpr('property="og:title"[^>]*content="[^"]*"', html))
+  title <- if (length(m)) sub('.*content="([^"]*)".*', "\\1", m) else ""
+  title <- trimws(title)
+  is_generic <- !nzchar(title) || grepl(PS_GENERIC_TITLE, title, perl = TRUE)
+  is_cs      <- grepl("coming soon", title, ignore.case = TRUE)
+  # A trustworthy "operational" signal = a specific location title
+  # (PlugShare uses "Name | City, ST | EV Station") with no "Coming Soon".
+  is_specific_open <- !is_generic && !is_cs && grepl("\\| EV Station", title, ignore.case = TRUE)
+  outcome <- if (is_cs) "coming_soon"
+             else if (is_specific_open) "candidate"
+             else "inconclusive"
+  list(ok = TRUE, outcome = outcome, title = title)
+}
+
+# ---- status display helpers + popup -----------------------------------------
+status_class <- function(op, ps) ifelse(op == "Yes", "op",
+  ifelse(grepl("Repair", ps), "ur", ifelse(grepl("Not found", ps), "nf", "cs")))
+status_color <- function(cls) c(op = INDOT$green, cs = INDOT$teal, nf = INDOT$gray,
+                                ur = INDOT$red, rv = INDOT$amber)[cls]
+status_label <- function(op, ps) ifelse(op == "Yes", "Operational",
+  ifelse(ps == "", "Coming Soon", ps))
+
+# ---- Indiana boundary ------------------------------------------------------
+# Prefer the official INDOT shapefile (Indiana_State_Boundary_2020, UTM 16N) via {sf},
+# transformed to WGS84 for leaflet. Fall back to the {maps} outline if sf/the file is absent.
+# The shapefile folder ships INSIDE this app folder (committed to GitHub), so look there
+# FIRST, then data/, then the project root — this keeps local + deployed behaviour identical.
+IN_SHP_NAME <- file.path("Indiana_State_Boundary_2020", "Indiana_State_Boundary_2020.shp")
+IN_SHP_PATH <- {
+  cands <- c(IN_SHP_NAME, file.path("data", IN_SHP_NAME), file.path("..", IN_SHP_NAME))
+  hit <- cands[file.exists(cands)]
+  if (length(hit)) hit[1] else NA_character_
+}
+IN_POLY <- NULL
+if (!is.na(IN_SHP_PATH) && requireNamespace("sf", quietly = TRUE)) {
+  IN_POLY <- tryCatch({
+    g <- sf::st_transform(sf::st_read(IN_SHP_PATH, quiet = TRUE), 4326)
+    sf::st_zm(sf::st_make_valid(g))
+  }, error = function(e) NULL)
+}
+# Always keep a lat/lon outline available (used for fallback + neighbor states).
+IN_BORDER <- map("state", "indiana", plot = FALSE, fill = FALSE)
+BS_BORDER <- map("state", c("illinois","kentucky","ohio","michigan"), plot = FALSE, fill = FALSE)
+# Indiana bounding box for "zoom to whole state" (from the shapefile if we have it).
+IN_BBOX <- if (!is.null(IN_POLY)) {
+  as.list(sf::st_bbox(IN_POLY))
+} else {
+  list(xmin = min(IN_BORDER$x, na.rm = TRUE), xmax = max(IN_BORDER$x, na.rm = TRUE),
+       ymin = min(IN_BORDER$y, na.rm = TRUE), ymax = max(IN_BORDER$y, na.rm = TRUE))
+}
+
+# Add the Indiana boundary to a leaflet map: filled polygon if we have the shapefile,
+# otherwise a polyline from {maps}. `fill` controls the subtle navy tint.
+add_indiana <- function(lf, fill = TRUE) {
+  if (!is.null(IN_POLY)) {
+    lf %>% leaflet::addPolygons(data = IN_POLY, color = INDOT$navy, weight = 2.5,
+      opacity = .95, fill = fill, fillColor = INDOT$navy, fillOpacity = if (fill) 0.05 else 0,
+      smoothFactor = 0.5)
+  } else {
+    lf %>% addPolylines(lng = IN_BORDER$x, lat = IN_BORDER$y, color = INDOT$navy,
+      weight = 2.5, opacity = .9)
+  }
+}
+
+# ---- Inline SVG icon set (enterprise popup cards) ---------------------------
+# 16px line icons, currentColor-driven so we can tint per row.
+svg_icon <- function(name, col = "#5b6472", sz = 15) {
+  paths <- list(
+    pin   = '<path d="M8 1.5c-2.5 0-4.5 2-4.5 4.5 0 3.2 4.5 8 4.5 8s4.5-4.8 4.5-8C12.5 3.5 10.5 1.5 8 1.5z"/><circle cx="8" cy="6" r="1.8" fill="#fff"/>',
+    plug  = '<path d="M5 1.5v3M11 1.5v3M3.5 4.5h9v2.5a4.5 4.5 0 0 1-9 0V4.5zM8 11.5v3"/>',
+    network = '<circle cx="8" cy="3.2" r="1.7"/><circle cx="3.4" cy="12" r="1.7"/><circle cx="12.6" cy="12" r="1.7"/><path d="M8 4.9 4.2 10.6M8 4.9l3.8 5.7M5 12h6"/>',
+    id    = '<rect x="2" y="3.5" width="12" height="9" rx="1.5"/><path d="M4.5 6.5h3M4.5 9h5"/>',
+    check = '<circle cx="8" cy="8" r="6.3"/><path d="M5.3 8.2l1.9 1.9 3.5-3.8" stroke="#fff"/>',
+    note  = '<path d="M3.5 2.5h9v11l-2-1.4-2 1.4-2-1.4-2 1.4v-11z"/><path d="M5.5 5.5h5M5.5 8h5"/>',
+    ext   = '<path d="M6 3.5H3.5v9h9V10M9.5 3.5H13v3.5M13 3.5 7.5 9"/>'
+  )
+  sprintf('<svg viewBox="0 0 16 16" width="%d" height="%d" fill="none" stroke="%s" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" style="vertical-align:-2px;flex:none">%s</svg>',
+          sz, sz, col, paths[[name]])
+}
+
+# SVG as an htmltools tag (for use in UI, e.g. the Review tab), not a popup string.
+svg_to_tag <- function(name, col = "#5b6472", sz = 16) HTML(svg_icon(name, col, sz))
+
+make_popup <- function(r) {
+  esc  <- function(v) htmlEscape(ifelse(is.na(v), "", as.character(v)))
+  has  <- function(v) !is.na(v) && nzchar(as.character(v))
+  navy <- INDOT$navy
+  row  <- function(icon, k, v) if (has(v)) sprintf(
+    "<div style='display:flex;align-items:flex-start;gap:8px;padding:5px 0;border-top:1px solid #eef1f6'>
+       %s<div style='flex:1'><div style='font-size:10px;text-transform:uppercase;letter-spacing:.4px;color:#9aa3b2;font-weight:700'>%s</div>
+       <div style='font-size:12.5px;color:#1d2633;font-weight:600'>%s</div></div></div>",
+    svg_icon(icon, navy), k, esc(v)) else ""
+  plugchips <- if (has(r$plugs))
+    paste0("<div style='margin:8px 0 2px'>",
+      paste(vapply(trimws(strsplit(as.character(r$plugs), ",")[[1]]), function(p)
+        sprintf("<span style='display:inline-block;background:#eef2f8;color:#33415c;border-radius:6px;padding:2px 9px;font-size:11px;font-weight:700;margin:2px 4px 2px 0'>%s</span>", esc(p)),
+        character(1)), collapse=""), "</div>") else ""
+  cta <- if (has(r$plugshare_url))
+    sprintf("<a href='%s' target='_blank' rel='noopener' style='display:flex;align-items:center;justify-content:center;gap:7px;margin-top:11px;background:%s;color:#fff;text-decoration:none;font-weight:700;padding:9px 12px;border-radius:9px;font-size:12.5px'>%s Open full PlugShare listing</a>",
+            r$plugshare_url, navy, svg_icon("ext", "#ffffff"))
+    else "<div style='margin-top:9px;color:#9aa3b2;font-size:11.5px;font-style:italic'>Not listed on PlugShare</div>"
+  notes <- if (has(r$notes))
+    sprintf("<div style='display:flex;gap:8px;margin-top:8px;background:#f7f9fc;border-radius:8px;padding:8px 10px'>%s<div style='font-size:11.5px;color:#566' >%s</div></div>",
+            svg_icon("note", "#9aa3b2"), esc(r$notes)) else ""
+  sprintf("<div style='font-family:Inter,Segoe UI,Arial;min-width:262px;max-width:312px'>
+      <div style='display:flex;align-items:flex-start;gap:9px'>
+        %s
+        <div style='flex:1'>
+          <div style='font-weight:800;color:%s;font-size:14.5px;line-height:1.2'>%s</div>
+          <div style='color:#6b7280;font-size:11.5px;margin-top:2px'>%s</div>
+        </div>
+      </div>
+      <div style='margin-top:9px'>
+        <span style='display:inline-flex;align-items:center;gap:5px;background:%s;color:#fff;padding:3px 11px;border-radius:999px;font-size:11px;font-weight:800;letter-spacing:.3px'>%s%s</span>
+      </div>
+      %s
+      <div style='margin-top:6px'>%s%s%s%s</div>
+      %s%s
+    </div>",
+    svg_icon("pin", r$color, 22), navy, esc(r$station_name), esc(r$address),
+    r$color, svg_icon("check", "#ffffff", 12), esc(toupper(r$disp)),
+    plugchips,
+    row("network", "Network", r$network), row("plug", "Chargers", r$chargers),
+    row("id", "PlugShare ID", r$location_id), row("check", "Verified", r$verified_date),
+    notes, cta)
+}
+
+# =============================================================================
+# UI
+# =============================================================================
+theme_app <- bs_theme(version = 5, bootswatch = "flatly",
+  primary = INDOT$navy, secondary = INDOT$gold, success = INDOT$green,
+  info = INDOT$teal, danger = INDOT$red,
+  base_font = font_google("Inter"), heading_font = font_google("Inter"), font_scale = 0.95)
+
+kpi_row <- function() layout_columns(col_widths = c(2,2,2,2,2,2), fill = FALSE,
+  value_box("Tracked", textOutput("kpi_total", inline = TRUE),
+            showcase = bs_icon("ev-station-fill"), theme = value_box_theme(bg = INDOT$navy, fg = "white")),
+  value_box("Operational", textOutput("kpi_op", inline = TRUE),
+            showcase = bs_icon("check-circle-fill"), theme = value_box_theme(bg = INDOT$green, fg = "white")),
+  value_box("Coming Soon", textOutput("kpi_cs", inline = TRUE),
+            showcase = bs_icon("clock-fill"), theme = value_box_theme(bg = INDOT$teal, fg = "white")),
+  value_box("Needs Review", textOutput("kpi_review", inline = TRUE),
+            showcase = bs_icon("exclamation-triangle-fill"), theme = value_box_theme(bg = INDOT$amber, fg = "white")),
+  value_box("Under Repair", textOutput("kpi_ur", inline = TRUE),
+            showcase = bs_icon("tools"), theme = value_box_theme(bg = INDOT$red, fg = "white")),
+  value_box("Not on PS", textOutput("kpi_nf", inline = TRUE),
+            showcase = bs_icon("question-circle-fill"), theme = value_box_theme(bg = INDOT$gray, fg = "white")))
+
+app_sidebar <- sidebar(width = 300, title = "Filters & actions", open = "open",
+  div(class = "filter-section",
+    tags$label("Status", class = "filter-label"),
+    checkboxGroupInput("flt_status", NULL,
+      choices = c("Operational","Coming Soon","Under Repair","Not found"),
+      selected = c("Operational","Coming Soon","Under Repair","Not found"))),
+  div(class = "filter-section",
+    tags$label("State", class = "filter-label"),
+    checkboxGroupInput("flt_state", NULL,
+      choices = sort(unique(BASE$state)), selected = sort(unique(BASE$state)))),
+  tags$hr(),
+  tags$label("Live PlugShare check", class = "filter-label"),
+  actionButton("check_all", "Check all stations now", icon = icon("satellite-dish"),
+               class = "btn btn-gold btn-sm w-100"),
+  tags$p(class = "text-muted small mt-2",
+    "Scrapes each station's PlugShare page. Any station that no longer says “Coming Soon” ",
+    "is ", tags$b("flagged for review"), " (see the Review tab) — nothing is changed automatically."),
+  actionButton("refresh", "Reload saved data", icon = icon("rotate"),
+               class = "btn btn-outline-primary btn-sm w-100 mt-1"),
+  tags$p(class = "text-muted small mt-2", textOutput("last_check_txt")))
+
+app_ui <- page_navbar(
+  title = tags$span(bs_icon("ev-station-fill", class = "me-2", style = "color:#FFC72C;"),
+                    "Coming Soon Tracker"),
+  theme = theme_app, fillable = TRUE,
+  navbar_options = navbar_options(bg = INDOT$navy, theme = "dark"),
+  header = tags$head(tags$link(rel = "stylesheet", href = "styles.css")),
+  sidebar = app_sidebar,
+
+  nav_panel(tagList(bs_icon("geo-alt-fill"), " Map"),
+    kpi_row(),
+    card(full_screen = TRUE,
+      card_header("Indiana Coming Soon Stations — click a marker for PlugShare detail"),
+      withSpinner(leafletOutput("map", height = "calc(100vh - 330px)"), color = INDOT$navy, type = 8))),
+
+  nav_panel(tagList(bs_icon("table"), " Tracker"),
+    card(full_screen = TRUE,
+      card_header(tags$span("Editable station log — saved to SQLite, shared across users"),
+        tags$span(class = "ms-auto", downloadButton("dl_csv", "Export CSV", class = "btn btn-sm btn-outline-primary"))),
+      div(class = "p-2",
+        helpText("Double-click PlugShare status / Operational / Network / Chargers / Notes to edit."),
+        withSpinner(DTOutput("tbl"), color = INDOT$navy, type = 8)))),
+
+  nav_panel(tagList(bs_icon("exclamation-triangle-fill"), " Review"),
+    card(full_screen = TRUE,
+      card_header(tags$span("Stations flagged by the live check — verify on PlugShare, then confirm"),
+        tags$span(class = "ms-auto",
+          actionButton("check_all2", "Run live check", icon = icon("satellite-dish"),
+                       class = "btn btn-sm btn-gold"))),
+      card_body(
+        div(class = "review-intro",
+          svg_to_tag("note", INDOT$navy, 16),
+          tags$span("A station appears here when PlugShare stops listing it as “Coming Soon”. ",
+            "Nothing is promoted automatically — open the listing, confirm it is genuinely live, ",
+            "then click ", tags$b("Confirm operational"), ". Confirmed flips should then be promoted ",
+            "to ", tags$code("master_Data.csv"), " in the main dashboard.")),
+        uiOutput("review_ui")))),
+
+  nav_panel(tagList(bs_icon("ev-front-fill"), " PlugShare"),
+    layout_columns(col_widths = c(4, 8),
+      div(class = "ps-side",
+        tags$div(class = "filter-label mb-2", "Station detail"),
+        uiOutput("ps_panel")),
+      card(full_screen = TRUE, min_height = 680,
+        card_header("Click a station on the map for its PlugShare detail"),
+        card_body(padding = 0,
+          withSpinner(leafletOutput("ps_map", height = 640), color = INDOT$navy, type = 8))))),
+
+  nav_spacer(),
+  nav_panel(tagList(bs_icon("info-circle"), " About"),
+    card(card_header("About this tracker"), card_body(div(class = "about-pane",
+      tags$h4("Purpose"),
+      tags$p("Tracks the Indiana NEVI dashboard's ", tags$b("Coming Soon"), " charging stations against ",
+             "PlugShare, with shared persistent edits and a live status auto-updater."),
+      tags$h4("Live auto-update"),
+      tags$p("\"Check all stations now\" fetches each station's PlugShare page and reads its ",
+             tags$code("og:title"), ". If \"(Coming Soon)\" disappears (and the page returns a ",
+             "specific listing, not the generic PlugShare homepage title), the station is ",
+             tags$b("flagged for review"), " on the Review tab — it is ", tags$b("never"),
+             " promoted automatically. A person verifies it on PlugShare and clicks ",
+             tags$b("Confirm operational"), ", then promotes the flip to ", tags$code("master_Data.csv"), "."),
+      tags$h4("Data"),
+      tags$ul(
+        tags$li("Stations + verification: ", tags$code("master_Data.csv"), " + ", tags$code("verifications.R")),
+        tags$li("Shared edits: ", tags$code("SQLite"), " (", tags$code("TRACKER_DB"), " env var on Connect/shinyapps)"),
+        tags$li("PlugShare status: public location pages (no API key).")),
+      tags$h4("Note"),
+      tags$p("PlugShare blocks iframe embedding (", tags$code("X-Frame-Options"),
+             "), so the PlugShare tab recreates the listing with an ESRI map + the data we hold, ",
+             "and deep-links to the live page.")))))
+)
+
+# =============================================================================
+# SERVER
+# =============================================================================
+server <- function(input, output, session) {
+  rv <- reactiveValues(track = read_tracking())
+
+  merged <- reactive({
+    m <- BASE[, c("station_id","station_name","address","state","lat","lon","location_id","plugshare_url")]
+    m <- dplyr::left_join(m, rv$track, by = "station_id")
+    if (!"review_flag" %in% names(m)) m$review_flag <- ""
+    m$review_flag[is.na(m$review_flag)] <- ""
+    m$cls <- status_class(m$operational, m$ps_status)
+    m$disp <- status_label(m$operational, m$ps_status)
+    # A flagged candidate is still "Coming Soon" underneath, but we surface it as amber
+    # "Needs review" everywhere it's shown, so it stands out without changing the status.
+    rv_flag <- m$review_flag == "candidate" & m$cls == "cs"
+    m$cls[rv_flag] <- "rv"
+    m$disp[rv_flag] <- "Needs review"
+    m$color <- vapply(m$cls, status_color, character(1))
+    m
+  })
+
+  filtered <- reactive({
+    m <- merged()
+    keep <- function(d) {
+      if (d == "Operational") "Operational" %in% input$flt_status
+      else if (grepl("Repair", d)) "Under Repair" %in% input$flt_status
+      else if (grepl("Not found", d)) "Not found" %in% input$flt_status
+      else "Coming Soon" %in% input$flt_status   # "Needs review" rides along with Coming Soon
+    }
+    m[vapply(m$disp, keep, logical(1)) & m$state %in% input$flt_state, ]
+  })
+
+  # KPIs (over all tracked, not filtered)
+  output$kpi_total <- renderText(nrow(merged()))
+  output$kpi_op <- renderText(sum(merged()$operational == "Yes", na.rm = TRUE))
+  output$kpi_cs <- renderText({ m <- merged(); sum(m$cls == "cs", na.rm = TRUE) })
+  output$kpi_ur <- renderText({ m <- merged(); sum(m$cls == "ur", na.rm = TRUE) })
+  output$kpi_nf <- renderText({ m <- merged(); sum(m$cls == "nf", na.rm = TRUE) })
+  output$last_check_txt <- renderText({
+    lc <- rv$track$last_checked; lc <- lc[lc != "" & !is.na(lc)]
+    if (length(lc) == 0) "No live check yet." else paste("Last live check:", max(lc))
+  })
+
+  # ---- Map ----
+  output$map <- renderLeaflet({
+    leaflet() %>%
+      addProviderTiles(providers$Esri.WorldStreetMap, group = "ESRI Streets") %>%
+      addProviderTiles(providers$Esri.WorldTopoMap,  group = "ESRI Topo") %>%
+      addProviderTiles(providers$Esri.WorldImagery,  group = "ESRI Imagery") %>%
+      addPolylines(lng = BS_BORDER$x, lat = BS_BORDER$y, color = "#9aa5b5", weight = 1,
+                   opacity = .6, group = "State borders") %>%
+      add_indiana(fill = TRUE) %>%
+      addLayersControl(baseGroups = c("ESRI Streets","ESRI Topo","ESRI Imagery"),
+                       options = layersControlOptions(collapsed = FALSE)) %>%
+      fitBounds(IN_BBOX$xmin, IN_BBOX$ymin, IN_BBOX$xmax, IN_BBOX$ymax)
+  })
+  observe({
+    m <- filtered(); m <- m[!is.na(m$lat) & !is.na(m$lon), ]
+    proxy <- leafletProxy("map") %>% clearMarkers() %>% clearControls()
+    if (nrow(m) > 0) {
+      proxy %>% addCircleMarkers(lng = m$lon, lat = m$lat, radius = 8, color = "#333", weight = 1,
+        fillColor = m$color, fillOpacity = .9,
+        popup = vapply(seq_len(nrow(m)), function(i) make_popup(m[i, ]), character(1)),
+        label = lapply(m$station_name, HTML)) %>%
+        addLegend("bottomright", colors = c(INDOT$green, INDOT$teal, INDOT$red, INDOT$gray),
+          labels = c("Operational","Coming Soon","Under Repair","Not on PlugShare"),
+          title = "Status", opacity = .9)
+    }
+  })
+
+  # ---- Tracker ----
+  dt_df <- reactive({
+    m <- merged()
+    df <- m[, c("station_id","station_name","state","disp","ps_status","operational",
+                "network","chargers","notes","plugshare_url")]
+    df$plugshare <- ifelse(df$plugshare_url != "",
+      sprintf("<a href='%s' target='_blank' rel='noopener'>PlugShare &#8599;</a>", df$plugshare_url),
+      "<span style='color:#999'>not listed</span>")
+    df$plugshare_url <- NULL
+    names(df) <- c("station_id","Station","State","Status","PlugShare status","Operational",
+                   "Network","Chargers","Notes","PlugShare")
+    df
+  })
+  output$tbl <- renderDT({
+    df <- dt_df()
+    ed <- which(names(df) %in% c("PlugShare status","Operational","Network","Chargers","Notes")) - 1
+    dt <- datatable(df, escape = FALSE, rownames = FALSE, selection = "none",
+      editable = list(target = "cell", disable = list(columns = setdiff(seq_len(ncol(df)) - 1, ed))),
+      options = list(pageLength = 25, scrollX = TRUE, dom = "ftip",
+        columnDefs = list(list(visible = FALSE, targets = 0))),
+      class = "row-border hover")   # no zebra "stripe" so the green row stands out cleanly
+    # Highlight OPERATIONAL stations: whole row gets a clear green fill + green left accent.
+    dt %>%
+      formatStyle("Operational", target = "row",
+        backgroundColor = styleEqual("Yes", "#c8edd3"),
+        borderLeft      = styleEqual("Yes", "4px solid #2E7D32")) %>%
+      formatStyle("Operational",
+        color = styleEqual("Yes", "#1b5e20"), fontWeight = styleEqual("Yes", "800"))
+  }, server = FALSE)
+  field_map <- c("PlugShare status"="ps_status","Operational"="operational",
+                 "Network"="network","Chargers"="chargers","Notes"="notes")
+  observeEvent(input$tbl_cell_edit, {
+    info <- input$tbl_cell_edit; df <- dt_df(); cn <- names(df)[info$col + 1]
+    if (cn %in% names(field_map)) {
+      update_cell(df$station_id[info$row], field_map[[cn]], info$value)
+      rv$track <- read_tracking()
+    }
+  })
+  observeEvent(input$refresh, { rv$track <- read_tracking() })
+  output$dl_csv <- downloadHandler(
+    filename = function() "coming_soon_tracker_export.csv",
+    content = function(file) {
+      m <- merged()
+      out <- m[, c("station_name","address","state","disp","ps_status","operational",
+                   "network","plugs","chargers","notes","location_id","plugshare_url","last_checked")]
+      names(out) <- c("Station","Address","State","Status","PlugShare_Status","Operational",
+                      "Network","Plugs","Chargers","Notes","PlugShare_ID","PlugShare_URL","Last_Checked")
+      write.csv(out, file, row.names = FALSE)
+    })
+
+  # ---- Live check (FLAG for review — never auto-flip) ----
+  # Returns counts so the caller can craft a message. A "candidate" is a station whose
+  # PlugShare title no longer says "Coming Soon" AND is a specific listing (not the
+  # generic homepage title). It is FLAGGED, not promoted: a person confirms it.
+  run_checks <- function(ids_df) {
+    flagged <- character(0); inconclusive <- 0L; n <- nrow(ids_df)
+    withProgress(message = "Checking PlugShare…", value = 0, {
+      for (i in seq_len(n)) {
+        r <- ids_df[i, ]
+        incProgress(1 / n, detail = r$station_name)
+        res <- scrape_plugshare_status(r$location_id)
+        if (!isTRUE(res$ok)) { inconclusive <- inconclusive + 1L; next }
+        cur_cs <- status_class(r$operational, r$ps_status) == "cs"
+        if (res$outcome == "candidate" && cur_cs) {
+          flagged <- c(flagged, r$station_name)
+          flag_review(r$station_id)         # raise the amber flag; status stays Coming Soon
+        } else if (res$outcome == "coming_soon") {
+          touch_checked(r$station_id)        # still coming soon — just record we looked
+        } else {
+          inconclusive <- inconclusive + 1L  # generic/blank title — DON'T act (avoids false positives)
+          touch_checked(r$station_id)
+        }
+      }
+    })
+    rv$track <- read_tracking()
+    list(flagged = flagged, inconclusive = inconclusive)
+  }
+  observeEvent(input$check_all, {
+    ids <- merged() %>% filter(location_id != "")
+    res <- run_checks(ids)
+    if (length(res$flagged) == 0)
+      showNotification(sprintf("Checked PlugShare — no new candidates.%s",
+        if (res$inconclusive > 0) sprintf(" (%d page(s) returned no clear status.)", res$inconclusive) else ""),
+        type = "message", duration = 7)
+    else
+      showNotification(HTML(paste0(
+        "<b>", length(res$flagged), " station(s) flagged for review:</b><br>",
+        paste(htmlEscape(res$flagged), collapse = "<br>"),
+        "<br><span style='font-size:11px'>PlugShare no longer lists these as \"Coming Soon\". ",
+        "<b>Verify on PlugShare</b>, then click <b>Confirm operational</b> in the Review tab. ",
+        "Nothing was changed automatically.</span>")),
+        type = "warning", duration = NULL)
+  })
+  # "Run live check" button on the Review tab triggers the same scan as the sidebar.
+  observeEvent(input$check_all2, {
+    ids <- merged() %>% filter(location_id != "")
+    res <- run_checks(ids)
+    if (length(res$flagged) == 0)
+      showNotification("Checked PlugShare — no new candidates.", type = "message", duration = 6)
+    else
+      showNotification(HTML(paste0("<b>", length(res$flagged),
+        " station(s) flagged below for review.</b>")), type = "warning", duration = 8)
+  })
+  observeEvent(input$check_one, {
+    s <- sel_station(); req(!is.null(s), nrow(s) == 1, s$location_id != "")
+    res <- run_checks(s)
+    showNotification(
+      if (length(res$flagged))
+        HTML(paste0("<b>", htmlEscape(s$station_name), "</b> may have gone live — ",
+                    "flagged for review. Verify on PlugShare, then confirm."))
+      else if (res$inconclusive)
+        paste0(s$station_name, ": PlugShare returned no clear status (try again later).")
+      else paste0(s$station_name, ": still Coming Soon."),
+      type = if (length(res$flagged)) "warning" else "message", duration = 8)
+  })
+
+  # ---- Review queue: confirm / dismiss flagged candidates ----
+  review_df <- reactive({
+    m <- merged()
+    m[!is.na(m$review_flag) & m$review_flag == "candidate", , drop = FALSE]
+  })
+  output$kpi_review <- renderText({ nrow(review_df()) })
+  output$review_ui <- renderUI({
+    rdf <- review_df()
+    if (nrow(rdf) == 0)
+      return(div(class = "review-empty",
+        svg_to_tag("check", INDOT$green, 26),
+        tags$div(tags$b("No stations awaiting review."),
+                 tags$div(class = "muted", "Run “Check all stations now” to scan PlugShare. ",
+                          "Any station that stops showing “Coming Soon” appears here for you to verify."))))
+    tagList(lapply(seq_len(nrow(rdf)), function(i) {
+      r <- rdf[i, ]
+      div(class = "review-card",
+        div(class = "rc-head",
+          span(class = "rc-dot", style = sprintf("background:%s", INDOT$amber)),
+          div(tags$div(class = "rc-name", r$station_name),
+              tags$div(class = "rc-addr", r$address))),
+        div(class = "rc-body",
+          tags$div(class = "rc-meta",
+            sprintf("Network: %s", ifelse(is.na(r$network) || r$network=="", "—", r$network)),
+            tags$span(class="rc-sep","•"),
+            sprintf("PlugShare ID: %s", ifelse(r$location_id=="", "—", r$location_id)),
+            if (!is.na(r$review_at) && r$review_at != "")
+              tagList(tags$span(class="rc-sep","•"), sprintf("Flagged: %s", substr(r$review_at,1,16)))),
+          tags$div(class = "rc-hint",
+            "PlugShare no longer lists this as “Coming Soon”. Open the listing, confirm it is ",
+            "actually live (chargers present / recent check-ins), then confirm.")),
+        div(class = "rc-actions",
+          if (r$plugshare_url != "")
+            tags$a(class = "btn btn-sm btn-outline-primary", href = r$plugshare_url,
+                   target = "_blank", rel = "noopener", HTML("Investigate on PlugShare &#8599;")),
+          actionButton(paste0("confirm_", r$station_id), "Confirm operational",
+                       class = "btn btn-sm btn-success"),
+          actionButton(paste0("dismiss_", r$station_id), "Still coming soon",
+                       class = "btn btn-sm btn-outline-secondary")))
+    }))
+  })
+  # Confirm/dismiss handlers — registered ONCE per station id (the set is fixed at 35),
+  # so they never stack on re-renders. Each fires whenever its button is clicked.
+  for (sid in BASE$station_id) local({
+    id <- sid
+    observeEvent(input[[paste0("confirm_", id)]], {
+      nm <- merged()$station_name[merged()$station_id == id][1]
+      confirm_operational(id); rv$track <- read_tracking()
+      showNotification(HTML(paste0("<b>", htmlEscape(nm), "</b> confirmed Operational.<br>",
+        "<span style='font-size:11px'>Saved to the tracker — ",
+        "promote to master_Data.csv after review.</span>")),
+        type = "message", duration = 8)
+    }, ignoreInit = TRUE)
+    observeEvent(input[[paste0("dismiss_", id)]], {
+      clear_review(id); rv$track <- read_tracking()
+    }, ignoreInit = TRUE)
+  })
+
+  # ---- PlugShare tab (click a marker → detail on the left + popup on the map) ----
+  ps_selected <- reactiveVal(NULL)   # holds the clicked station_id (NULL = nothing selected yet)
+  sel_station <- reactive({
+    id <- ps_selected(); if (is.null(id)) return(NULL)
+    m <- merged(); s <- m[m$station_id == id, ]
+    if (nrow(s) == 0) NULL else s[1, ]
+  })
+
+  # The map is drawn ONCE: all stations + the Indiana boundary, fit to the whole state.
+  # Markers carry layerId = station_id so a click tells us which station was tapped.
+  output$ps_map <- renderLeaflet({
+    all <- isolate(merged()); all <- all[!is.na(all$lat) & !is.na(all$lon), ]
+    leaflet(options = leafletOptions(zoomControl = TRUE)) %>%
+      addProviderTiles(providers$Esri.WorldStreetMap, group = "ESRI Streets") %>%
+      addProviderTiles(providers$Esri.WorldTopoMap,   group = "ESRI Topo") %>%
+      addProviderTiles(providers$Esri.WorldImagery,   group = "ESRI Imagery") %>%
+      addLayersControl(baseGroups = c("ESRI Streets","ESRI Topo","ESRI Imagery"),
+                       options = layersControlOptions(collapsed = TRUE)) %>%
+      addPolylines(lng = BS_BORDER$x, lat = BS_BORDER$y, color = "#9aa5b5",
+                   weight = 1, opacity = .7) %>%
+      add_indiana(fill = TRUE) %>%
+      # No click popup here — clicking a marker fills the sidebar detail panel instead
+      # (avoids duplicating the same info on the map and in the sidebar). Hover shows the name.
+      addCircleMarkers(data = all, lng = ~lon, lat = ~lat, layerId = ~station_id,
+        radius = 9, color = "#fff", weight = 2, fillColor = ~color, fillOpacity = .95,
+        label = lapply(paste0("<b>", htmlEscape(all$station_name), "</b><br>",
+                              htmlEscape(all$disp)), HTML)) %>%
+      addLegend("bottomright",
+        colors = c(INDOT$green, INDOT$teal, INDOT$amber, INDOT$red, INDOT$gray),
+        labels = c("Operational","Coming Soon","Needs Review","Under Repair","Not on PlugShare"),
+        title = "Status", opacity = .9) %>%
+      fitBounds(IN_BBOX$xmin, IN_BBOX$ymin, IN_BBOX$xmax, IN_BBOX$ymax)
+  })
+
+  # Keep marker colours in sync with status changes (flag/confirm) without redrawing the map.
+  observe({
+    all <- merged(); all <- all[!is.na(all$lat) & !is.na(all$lon), ]
+    leafletProxy("ps_map") %>% clearMarkers() %>%
+      addCircleMarkers(data = all, lng = ~lon, lat = ~lat, layerId = ~station_id,
+        radius = 9, color = "#fff", weight = 2, fillColor = ~color, fillOpacity = .95,
+        label = lapply(paste0("<b>", htmlEscape(all$station_name), "</b><br>",
+                              htmlEscape(all$disp)), HTML))
+  })
+
+  # A marker click selects the station: left panel updates, and we ease the map toward it.
+  observeEvent(input$ps_map_marker_click, {
+    clk <- input$ps_map_marker_click
+    ps_selected(clk$id)
+    leafletProxy("ps_map") %>% flyTo(clk$lng, clk$lat, zoom = 13)
+  })
+
+  output$ps_panel <- renderUI({
+    s <- sel_station()
+    if (is.null(s))   # default prompt before anything is clicked
+      return(div(class = "ps-empty",
+        svg_to_tag("pin", INDOT$navy, 26),
+        tags$div(tags$b("Click a station on the map"),
+          tags$div(class = "muted",
+            "Its PlugShare detail and a link to the live listing will appear here."))))
+    line <- function(k, v) if (!is.na(v) && v != "")
+      div(class = "ps-line", span(class = "k", k), span(class = "v", v)) else NULL
+    plugs <- if (!is.na(s$plugs) && s$plugs != "")
+      lapply(strsplit(s$plugs, ",\\s*")[[1]], function(p) span(class = "ps-plug", p)) else NULL
+    open <- if (s$plugshare_url != "")
+      tags$a(class = "ps-open", href = s$plugshare_url, target = "_blank", rel = "noopener",
+             HTML("Open full PlugShare listing &#8599;"))
+      else span(class = "ps-note", "Not listed on PlugShare.")
+    div(class = "ps-panel",
+      div(class = "ps-head", tags$h3(s$station_name), div(class = "ps-sub", s$address),
+          span(class = paste("ps-status", paste0("st-", s$cls)), s$disp)),
+      div(class = "ps-body",
+        if (!is.null(plugs)) div(style = "margin-bottom:8px", plugs),
+        line("Network", s$network), line("Chargers", s$chargers),
+        line("PlugShare ID", s$location_id), line("Verified", s$verified_date),
+        line("Last live check", s$last_checked),
+        if (!is.na(s$notes) && s$notes != "") div(class = "ps-note", s$notes),
+        if (s$location_id != "")
+          actionButton("check_one", "Check this station's live status",
+                       icon = icon("satellite-dish"), class = "btn btn-gold btn-sm w-100 mt-2 mb-2"),
+        open,
+        div(class = "ps-note", "PlugShare blocks iframe embedding, so this recreates the listing; the link opens the live page.")))
+  })
+}
+
+shinyApp(app_ui, server)

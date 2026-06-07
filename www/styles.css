@@ -1,0 +1,105 @@
+/* =============================================================================
+   Coming Soon Tracker — INDOT theme on bslib (Bootstrap 5)
+   Design language adopted from the NEVI National Dashboard.
+   ============================================================================= */
+:root{
+  --navy:#002F6C; --navy-dark:#001A40; --gold:#FFC72C; --gold-d:#d4a521;
+  --bg:#F4F6FA; --muted:#6B7280; --border:#E5E7EB;
+  --green:#2E7D32; --teal:#17A2B8; --amber:#E8910C; --red:#DC3545; --gray:#787878;
+}
+
+/* ---- Review tab (flagged-candidate queue) ---- */
+.review-intro{display:flex;gap:10px;align-items:flex-start;background:#fff7e8;
+  border:1px solid #f3d49a;border-radius:10px;padding:11px 14px;margin:4px 0 16px;
+  font-size:13.5px;color:#5b4a22;line-height:1.5}
+.review-intro code{background:#fdeccf;color:#8a5a00;padding:1px 5px;border-radius:4px;font-size:.85em}
+.review-empty{display:flex;gap:12px;align-items:center;color:var(--muted);
+  background:#f2faf4;border:1px solid #cdeccf;border-radius:12px;padding:18px 20px}
+.review-empty .muted{font-size:13px;color:var(--muted);margin-top:3px;font-weight:400}
+.review-card{border:1px solid var(--border);border-left:5px solid var(--amber);border-radius:12px;
+  background:#fff;box-shadow:0 1px 3px rgba(0,0,0,.05);padding:14px 18px;margin-bottom:12px}
+.review-card .rc-head{display:flex;gap:11px;align-items:flex-start}
+.review-card .rc-dot{width:12px;height:12px;border-radius:50%;margin-top:5px;flex:none;
+  box-shadow:0 0 0 4px rgba(232,145,12,.18)}
+.review-card .rc-name{font-weight:800;color:var(--navy-dark);font-size:15px;line-height:1.2}
+.review-card .rc-addr{color:var(--muted);font-size:12px;margin-top:1px}
+.review-card .rc-body{margin:9px 0 12px}
+.review-card .rc-meta{font-size:12px;color:#46506180;color:#465061;display:flex;flex-wrap:wrap;gap:6px;align-items:center}
+.review-card .rc-sep{color:#c5ccd6}
+.review-card .rc-hint{font-size:12px;color:#7a6320;background:#fff8ec;border-radius:8px;
+  padding:7px 10px;margin-top:8px;line-height:1.45}
+.review-card .rc-actions{display:flex;gap:8px;flex-wrap:wrap}
+.review-card .rc-actions .btn{font-weight:600}
+body{background:var(--bg)}
+
+/* Navbar */
+.navbar{box-shadow:0 1px 4px rgba(0,0,0,.10)}
+.navbar-brand{font-weight:700;letter-spacing:.2px}
+.navbar .nav-link{color:rgba(255,255,255,.85)}
+.navbar .nav-link.active,.navbar .nav-link:hover{
+  color:var(--gold)!important;background-color:rgba(255,255,255,.06)}
+
+/* Sidebar */
+.bslib-sidebar-layout>.sidebar{background:#fff;border-right:1px solid var(--border)}
+.filter-label{font-size:.78rem;font-weight:700;text-transform:uppercase;
+  letter-spacing:.4px;color:var(--navy-dark);margin-bottom:.3rem;display:block}
+.filter-section{margin-bottom:1rem}
+
+/* Cards */
+.card{border:1px solid var(--border);box-shadow:0 1px 3px rgba(0,0,0,.04);border-radius:10px}
+.card-header{background:#fff;border-bottom:2px solid var(--gold);font-weight:700;
+  color:var(--navy-dark);font-size:.95rem}
+
+/* Value boxes */
+.value-box .value-box-title{font-size:.74rem;font-weight:700;text-transform:uppercase;
+  letter-spacing:.4px;opacity:.92}
+.value-box .value-box-value{font-size:1.9rem;font-weight:800;line-height:1.1}
+.value-box p{margin:.2rem 0 0 0;font-size:.78rem;opacity:.85}
+
+/* DataTable theme */
+table.dataTable thead th{background:var(--navy);color:#fff;border-bottom:2px solid var(--gold)}
+table.dataTable tbody tr:hover{background:#EEF2FB}
+/* Operational rows (inline green from DT formatStyle) keep their green even on hover. */
+table.dataTable tbody tr:hover td{background:transparent}
+/* Operational rows are tinted green via DT formatStyle (Operational == "Yes"). */
+.dt-buttons .btn{background:var(--navy);color:#fff;border:none}
+.dt-buttons .btn:hover{background:var(--navy-dark)}
+
+/* Leaflet legend polish */
+.info.legend{border-radius:6px;box-shadow:0 2px 6px rgba(0,0,0,.15);
+  padding:8px 12px;background:rgba(255,255,255,.96);font-size:.8rem}
+
+/* ---- PlugShare-style panel (left side of PlugShare tab) ---- */
+.ps-panel{border:1px solid var(--border);border-radius:12px;overflow:hidden;background:#fff;
+  box-shadow:0 1px 3px rgba(0,0,0,.06)}
+.ps-panel .ps-head{background:linear-gradient(135deg,var(--navy),#0a4aa0);color:#fff;padding:16px 18px}
+.ps-panel .ps-head h3{margin:0;font-size:18px;font-weight:700;line-height:1.2}
+.ps-panel .ps-head .ps-sub{color:#cdd9f0;font-size:12.5px;margin-top:4px}
+.ps-status{display:inline-block;margin-top:10px;padding:4px 12px;border-radius:999px;
+  font-size:12px;font-weight:800;color:#fff}
+.st-op{background:var(--green)} .st-cs{background:var(--teal)}
+.st-nf{background:var(--gray)} .st-ur{background:var(--red)} .st-rv{background:var(--amber)}
+.ps-body{padding:14px 18px}
+.ps-line{display:flex;justify-content:space-between;gap:14px;padding:8px 0;
+  border-bottom:1px solid var(--border);font-size:13.5px}
+.ps-line .k{color:var(--muted);font-weight:600} .ps-line .v{font-weight:700;color:#1d2633;text-align:right}
+.ps-plug{display:inline-flex;align-items:center;gap:6px;background:#eef2f8;color:#33415c;
+  border-radius:6px;padding:2px 9px;font-size:11.5px;font-weight:700;margin:2px 4px 2px 0}
+.ps-open{display:inline-block;margin-top:14px;background:var(--navy);color:#fff!important;
+  text-decoration:none;font-weight:700;padding:10px 16px;border-radius:9px;font-size:13.5px}
+.ps-open:hover{background:var(--navy-dark)}
+.ps-note{font-size:11.5px;color:var(--muted);margin-top:10px;font-style:italic}
+.ps-checked{font-size:11.5px;color:var(--muted);margin-top:6px}
+
+/* ---- PlugShare tab: left detail column ---- */
+.ps-side{padding:2px 2px 0}
+.ps-empty{display:flex;gap:12px;align-items:flex-start;color:var(--muted);
+  background:#fff;border:1px dashed var(--border);border-radius:12px;padding:20px 18px}
+.ps-empty .muted{font-size:13px;color:var(--muted);margin-top:4px;line-height:1.5}
+
+.live-banner{background:#fff7df;border:1px solid var(--gold);border-radius:8px;
+  padding:9px 13px;font-size:13px;color:var(--navy-dark);margin-bottom:10px}
+.btn-gold{background:var(--gold);color:var(--navy-dark);border:none;font-weight:700}
+.btn-gold:hover{background:var(--gold-d);color:var(--navy-dark)}
+.about-pane h4{color:var(--navy-dark);margin-top:1.1rem;font-size:1rem}
+.about-pane code{font-size:.78rem;background:#F0F2F7;color:#B1003E;padding:2px 5px;border-radius:3px}
