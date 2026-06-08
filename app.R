@@ -66,6 +66,11 @@ build_base <- function() {
       location_id = vid,
       plugshare_url = if (vid != "") paste0("https://www.plugshare.com/location/", vid) else "",
       ps_status = gv(vi, "status"), operational = gv(vi, "operational"),
+      # master_operational: TRUE for stations flagged PlugShare_Operational=Yes in master_Data.csv.
+      # This is the "counts as operational" signal (Schmidt, Pilot Greenfield, BIC) used for the
+      # KPI count and the green Tracker rows. The MAP color still comes from verifications
+      # (so BIC stays red = Under Repair even though it counts as operational).
+      master_operational = cs$data_source[i] == "Other_Operational_ComingSoon",
       network = ifelse(is.na(cs$network[i]) || cs$network[i] == "", gv(vi, "network"), cs$network[i]),
       plugs = gv(vi, "plugs"), chargers = gv(vi, "chargers"), notes = gv(vi, "notes"),
       verified = if (!is.na(vi)) "Yes" else "", stringsAsFactors = FALSE)
@@ -182,6 +187,8 @@ scrape_plugshare_status <- function(id) {
 }
 
 # ---- status display helpers + popup -----------------------------------------
+# Treat a logical vector's NAs as FALSE (master_operational can be NA after a join).
+isTRUE_vec <- function(x) !is.na(x) & x
 status_class <- function(op, ps) ifelse(op == "Yes", "op",
   ifelse(grepl("Repair", ps), "ur", ifelse(grepl("Not found", ps), "nf", "cs")))
 status_color <- function(cls) c(op = INDOT$green, cs = INDOT$teal, nf = INDOT$gray,
@@ -313,7 +320,7 @@ kpi_row <- function() layout_columns(col_widths = c(2,2,2,2,2,2), fill = FALSE,
             showcase = bs_icon("exclamation-triangle-fill"), theme = value_box_theme(bg = INDOT$amber, fg = "white")),
   value_box("Under Repair", textOutput("kpi_ur", inline = TRUE),
             showcase = bs_icon("tools"), theme = value_box_theme(bg = INDOT$red, fg = "white")),
-  value_box("Not on PS", textOutput("kpi_nf", inline = TRUE),
+  value_box("Not on PlugShare", textOutput("kpi_nf", inline = TRUE),
             showcase = bs_icon("question-circle-fill"), theme = value_box_theme(bg = INDOT$gray, fg = "white")))
 
 app_sidebar <- sidebar(width = 300, title = "Filters & actions", open = "open",
@@ -340,6 +347,7 @@ app_sidebar <- sidebar(width = 300, title = "Filters & actions", open = "open",
 app_ui <- page_navbar(
   title = tags$span(bs_icon("ev-station-fill", class = "me-2", style = "color:#FFC72C;"),
                     "Coming Soon Tracker"),
+  window_title = "Coming Soon Tracker — Indiana NEVI",  # plain-text browser tab title (not the SVG)
   theme = theme_app, fillable = TRUE,
   navbar_options = navbar_options(bg = INDOT$navy, theme = "dark"),
   header = tags$head(tags$link(rel = "stylesheet", href = "styles.css")),
@@ -415,7 +423,8 @@ server <- function(input, output, session) {
   rv <- reactiveValues(track = read_tracking())
 
   merged <- reactive({
-    m <- BASE[, c("station_id","station_name","address","state","lat","lon","location_id","plugshare_url")]
+    m <- BASE[, c("station_id","station_name","address","state","lat","lon",
+                  "location_id","plugshare_url","master_operational")]
     m <- dplyr::left_join(m, rv$track, by = "station_id")
     if (!"review_flag" %in% names(m)) m$review_flag <- ""
     m$review_flag[is.na(m$review_flag)] <- ""
@@ -426,6 +435,11 @@ server <- function(input, output, session) {
     rv_flag <- m$review_flag == "candidate" & m$cls == "cs"
     m$cls[rv_flag] <- "rv"
     m$disp[rv_flag] <- "Needs review"
+    # Stations flagged operational in master_Data.csv (Schmidt, Pilot Greenfield, BIC) are shown
+    # GREEN/"Operational" everywhere — map marker, KPI count, and Tracker row — for consistency.
+    op_flag <- isTRUE_vec(m$master_operational)
+    m$cls[op_flag] <- "op"
+    m$disp[op_flag] <- "Operational"
     m$color <- vapply(m$cls, status_color, character(1))
     m
   })
@@ -441,9 +455,11 @@ server <- function(input, output, session) {
     m[vapply(m$disp, keep, logical(1)) & m$state %in% input$flt_state, ]
   })
 
-  # KPIs (over all tracked, not filtered)
+  # KPIs (over all tracked, not filtered). cls is authoritative: master_operational stations
+  # (Schmidt, Pilot Greenfield, BIC) are already forced to "op" in merged(), so counts, map
+  # color, and Tracker rows all agree.
   output$kpi_total <- renderText(nrow(merged()))
-  output$kpi_op <- renderText(sum(merged()$operational == "Yes", na.rm = TRUE))
+  output$kpi_op <- renderText({ m <- merged(); sum(m$cls == "op", na.rm = TRUE) })
   output$kpi_cs <- renderText({ m <- merged(); sum(m$cls == "cs", na.rm = TRUE) })
   output$kpi_ur <- renderText({ m <- merged(); sum(m$cls == "ur", na.rm = TRUE) })
   output$kpi_nf <- renderText({ m <- merged(); sum(m$cls == "nf", na.rm = TRUE) })
@@ -482,6 +498,13 @@ server <- function(input, output, session) {
   # ---- Tracker ----
   dt_df <- reactive({
     m <- merged()
+    # The displayed "Operational" column reflects the TRUE operational state: a station counts as
+    # operational if flagged in master_Data.csv (Schmidt, Pilot Greenfield, BIC) or confirmed in the
+    # tracker. This is what drives the green row highlight below (so BIC's row is green too, even
+    # though its map marker stays red = Under Repair).
+    m$operational <- ifelse(isTRUE_vec(m$master_operational) |
+                              (!is.na(m$operational) & m$operational == "Yes"),
+                            "Yes", ifelse(is.na(m$operational), "", m$operational))
     df <- m[, c("station_id","station_name","state","disp","ps_status","operational",
                 "network","chargers","notes","plugshare_url")]
     df$plugshare <- ifelse(df$plugshare_url != "",
@@ -495,18 +518,19 @@ server <- function(input, output, session) {
   output$tbl <- renderDT({
     df <- dt_df()
     ed <- which(names(df) %in% c("PlugShare status","Operational","Network","Chargers","Notes")) - 1
+    op_col <- which(names(df) == "Operational") - 1  # 0-based column index for the JS callback
+    # Tag OPERATIONAL rows with a CSS class via rowCallback. A class (styled with !important in
+    # styles.css) wins permanently over DataTables' hover/stripe styles — so the whole row stays
+    # light green at all times, not just on hover. Text stays normal/black like other rows.
     dt <- datatable(df, escape = FALSE, rownames = FALSE, selection = "none",
       editable = list(target = "cell", disable = list(columns = setdiff(seq_len(ncol(df)) - 1, ed))),
       options = list(pageLength = 25, scrollX = TRUE, dom = "ftip",
-        columnDefs = list(list(visible = FALSE, targets = 0))),
-      class = "row-border hover")   # no zebra "stripe" so the green row stands out cleanly
-    # Highlight OPERATIONAL stations: whole row gets a clear green fill + green left accent.
-    dt %>%
-      formatStyle("Operational", target = "row",
-        backgroundColor = styleEqual("Yes", "#c8edd3"),
-        borderLeft      = styleEqual("Yes", "4px solid #2E7D32")) %>%
-      formatStyle("Operational",
-        color = styleEqual("Yes", "#1b5e20"), fontWeight = styleEqual("Yes", "800"))
+        columnDefs = list(list(visible = FALSE, targets = 0)),
+        rowCallback = DT::JS(sprintf(
+          "function(row, data) { if (data[%d] === 'Yes') { $(row).addClass('op-row-green'); } }",
+          op_col))),
+      class = "row-border hover")
+    dt
   }, server = FALSE)
   field_map <- c("PlugShare status"="ps_status","Operational"="operational",
                  "Network"="network","Chargers"="chargers","Notes"="notes")

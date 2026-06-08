@@ -59,9 +59,17 @@ body{background:var(--bg)}
 /* DataTable theme */
 table.dataTable thead th{background:var(--navy);color:#fff;border-bottom:2px solid var(--gold)}
 table.dataTable tbody tr:hover{background:#EEF2FB}
-/* Operational rows (inline green from DT formatStyle) keep their green even on hover. */
-table.dataTable tbody tr:hover td{background:transparent}
-/* Operational rows are tinted green via DT formatStyle (Operational == "Yes"). */
+/* Operational rows: whole row PERMANENTLY light green (class added via DT rowCallback).
+   !important + cell-level rule beat DataTables' hover/stripe so the green never disappears. */
+table.dataTable tbody tr.op-row-green,
+table.dataTable tbody tr.op-row-green td,
+table.dataTable tbody tr.op-row-green:hover,
+table.dataTable tbody tr.op-row-green:hover td{
+  background:#d6f5e0 !important;
+}
+table.dataTable tbody tr.op-row-green td:first-child{
+  border-left:4px solid #2E7D32;
+}
 .dt-buttons .btn{background:var(--navy);color:#fff;border:none}
 .dt-buttons .btn:hover{background:var(--navy-dark)}
 
