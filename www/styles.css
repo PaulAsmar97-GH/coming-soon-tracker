@@ -76,6 +76,9 @@ table.dataTable tbody tr.op-row-green td:first-child{
 /* Leaflet legend polish */
 .info.legend{border-radius:6px;box-shadow:0 2px 6px rgba(0,0,0,.15);
   padding:8px 12px;background:rgba(255,255,255,.96);font-size:.8rem}
+/* Status legend: pushed DOWN from the top-right ESRI layers control so it sits a bit
+   toward the middle-right with breathing room (not crammed against the radio buttons). */
+.status-legend{margin-top:90px !important;margin-right:6px !important}
 
 /* ---- PlugShare-style panel (left side of PlugShare tab) ---- */
 .ps-panel{border:1px solid var(--border);border-radius:12px;overflow:hidden;background:#fff;

@@ -387,10 +387,11 @@ app_ui <- page_navbar(
       div(class = "ps-side",
         tags$div(class = "filter-label mb-2", "Station detail"),
         uiOutput("ps_panel")),
-      card(full_screen = TRUE, min_height = 680,
+      card(full_screen = TRUE,
         card_header("Click a station on the map for its PlugShare detail"),
         card_body(padding = 0,
-          withSpinner(leafletOutput("ps_map", height = 640), color = INDOT$navy, type = 8))))),
+          withSpinner(leafletOutput("ps_map", height = "calc(100vh - 180px)"),
+                      color = INDOT$navy, type = 8))))),
 
   nav_spacer(),
   nav_panel(tagList(bs_icon("info-circle"), " About"),
@@ -489,9 +490,9 @@ server <- function(input, output, session) {
         fillColor = m$color, fillOpacity = .9,
         popup = vapply(seq_len(nrow(m)), function(i) make_popup(m[i, ]), character(1)),
         label = lapply(m$station_name, HTML)) %>%
-        addLegend("bottomright", colors = c(INDOT$green, INDOT$teal, INDOT$red, INDOT$gray),
+        addLegend("topright", colors = c(INDOT$green, INDOT$teal, INDOT$red, INDOT$gray),
           labels = c("Operational","Coming Soon","Under Repair","Not on PlugShare"),
-          title = "Status", opacity = .9)
+          title = "Status", opacity = .9, className = "info legend status-legend")
     }
   })
 
@@ -704,10 +705,10 @@ server <- function(input, output, session) {
         radius = 9, color = "#fff", weight = 2, fillColor = ~color, fillOpacity = .95,
         label = lapply(paste0("<b>", htmlEscape(all$station_name), "</b><br>",
                               htmlEscape(all$disp)), HTML)) %>%
-      addLegend("bottomright",
+      addLegend("topright",
         colors = c(INDOT$green, INDOT$teal, INDOT$amber, INDOT$red, INDOT$gray),
         labels = c("Operational","Coming Soon","Needs Review","Under Repair","Not on PlugShare"),
-        title = "Status", opacity = .9) %>%
+        title = "Status", opacity = .9, className = "info legend status-legend") %>%
       fitBounds(IN_BBOX$xmin, IN_BBOX$ymin, IN_BBOX$xmax, IN_BBOX$ymax)
   })
 
