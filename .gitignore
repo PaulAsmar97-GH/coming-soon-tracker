@@ -10,6 +10,11 @@ credentials.R
 *.sqlite3
 data/tracker_store.sqlite
 
+# ---- Local backups (never commit) ----
+*.bak
+*.bak[0-9]
+*.bak[0-9][0-9]
+
 # ---- R session / build artifacts ----
 .Rproj.user/
 .Rhistory

@@ -31,6 +31,14 @@ INDOT <- list(navy = "#002F6C", navy_dark = "#001A40", gold = "#FFC72C",
               green = "#2E7D32", teal = "#17A2B8", red = "#DC3545", gray = "#787878",
               amber = "#E8910C")
 
+# ---- Access credentials (shared login gate) --------------------------------
+# A single shared username/password gates the whole app. Defaults are provided so it
+# works out of the box, but on Posit Connect Cloud set TRACKER_USER / TRACKER_PASS in
+# Settings -> Vars to override them WITHOUT putting the password in the public repo.
+AUTH_USER <- Sys.getenv("TRACKER_USER", "INDOTtracker")
+AUTH_PASS <- Sys.getenv("TRACKER_PASS", "INDOTcomingsoon?!2026")
+`%||%` <- function(a, b) if (is.null(a) || length(a) == 0) b else a
+
 slugify <- function(x) tolower(gsub("(^-|-$)", "", gsub("[^A-Za-z0-9]+", "-", trimws(x))))
 
 # ---- base data from master + verifications ----------------------------------
@@ -344,7 +352,7 @@ app_sidebar <- sidebar(width = 300, title = "Filters & actions", open = "open",
                class = "btn btn-outline-primary btn-sm w-100 mt-1"),
   tags$p(class = "text-muted small mt-2", textOutput("last_check_txt")))
 
-app_ui <- page_navbar(
+main_ui <- page_navbar(
   title = tags$span(bs_icon("ev-station-fill", class = "me-2", style = "color:#FFC72C;"),
                     "Coming Soon Tracker"),
   window_title = "Coming Soon Tracker — Indiana NEVI",  # plain-text browser tab title (not the SVG)
@@ -394,6 +402,9 @@ app_ui <- page_navbar(
                       color = INDOT$navy, type = 8))))),
 
   nav_spacer(),
+  nav_item(
+    actionButton("logout_btn", tagList(bs_icon("box-arrow-right"), " Logout"),
+                 class = "btn btn-sm logout-btn")),
   nav_panel(tagList(bs_icon("info-circle"), " About"),
     card(card_header("About this tracker"), card_body(div(class = "about-pane",
       tags$h4("Purpose"),
@@ -417,10 +428,77 @@ app_ui <- page_navbar(
              "and deep-links to the live page.")))))
 )
 
+# ---- Login gate UI ----------------------------------------------------------
+# INDOT-themed login rendered as a FIXED FULL-SCREEN OVERLAY baked into the STATIC UI
+# (so it paints on the very first frame — no flash of the app behind it). The server
+# only toggles the body class `app-authed`, which CSS uses to hide the overlay. The
+# real app underneath is the untouched main_ui, so its bslib layout is never disturbed.
+login_overlay <- div(class = "login-wrap", id = "login-overlay",
+  div(class = "login-card",
+    div(class = "login-logos",
+      tags$img(src = "indiana_charging_crossroads_logo.png", class = "login-logo", alt = "Indiana Charging Crossroads"),
+      tags$img(src = "indiana_dot_logo.png", class = "login-logo", alt = "Indiana Department of Transportation")),
+    div(class = "login-title", "Coming Soon Tracker"),
+    div(class = "login-sub", "Indiana NEVI Program"),
+    div(class = "login-body",
+      tags$label("Username", class = "login-label", `for` = "login_user"),
+      textInput("login_user", NULL, placeholder = "Username", width = "100%"),
+      tags$label("Password", class = "login-label", `for` = "login_pass"),
+      passwordInput("login_pass", NULL, placeholder = "Password", width = "100%"),
+      uiOutput("login_err_ui"),
+      actionButton("login_btn", "Sign in", class = "btn login-btn w-100"),
+      div(class = "login-foot", "INDOT · Indiana Charging Crossroads"))))
+
+# Top-level UI: the REAL app (main_ui, untouched) with the login overlay baked in as
+# static markup. CSS hides main content + shows the overlay UNTIL the body gets the
+# `app-authed` class (added by the server on successful login, removed on logout).
+app_ui <- tagList(
+  tags$head(tags$link(rel = "stylesheet", href = "styles.css")),
+  main_ui,
+  login_overlay,
+  tags$script(htmltools::HTML(paste0(
+    "document.addEventListener('keydown', function(e){",
+    "  if(e.key==='Enter' && !document.body.classList.contains('app-authed')){",
+    "    var b=document.getElementById('login_btn'); if(b){ b.click(); } }",
+    "});",
+    "if (window.Shiny) {",
+    "  Shiny.addCustomMessageHandler('authToggle', function(m){",
+    "    if (m && m.authed) { document.body.classList.add('app-authed'); }",
+    "    else { document.body.classList.remove('app-authed'); ",
+    "           var u=document.getElementById('login_user'); if(u){ u.focus(); } }",
+    "  });",
+    "}")))
+)
+
 # =============================================================================
 # SERVER
 # =============================================================================
 server <- function(input, output, session) {
+  # ---- Login gate ----------------------------------------------------------
+  # The overlay is baked into the static UI (no flash). We hide it by toggling the
+  # body class `app-authed` (CSS does the showing/hiding). Login adds it; logout removes it.
+  authed <- reactiveVal(FALSE)
+  login_err <- reactiveVal(NULL)
+  output$login_err_ui <- renderUI({
+    if (is.null(login_err())) NULL else div(class = "login-error", login_err())
+  })
+  observeEvent(input$login_btn, {
+    ok <- identical(trimws(input$login_user %||% ""), AUTH_USER) &&
+          identical(input$login_pass %||% "", AUTH_PASS)
+    if (ok) {
+      authed(TRUE); login_err(NULL)
+      session$sendCustomMessage("authToggle", list(authed = TRUE))
+    } else {
+      login_err("Incorrect username or password.")
+    }
+  })
+  observeEvent(input$logout_btn, {
+    authed(FALSE); login_err(NULL)
+    updateTextInput(session, "login_user", value = "")
+    updateTextInput(session, "login_pass", value = "")
+    session$sendCustomMessage("authToggle", list(authed = FALSE))
+  })
+
   rv <- reactiveValues(track = read_tracking())
 
   merged <- reactive({

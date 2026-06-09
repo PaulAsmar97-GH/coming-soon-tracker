@@ -26,7 +26,6 @@ c("1776 S Court St","625361","Coming Soon","No","Non-networked","CCS1","1","",""
 c("215 W Day Rd","657329","Coming Soon","No","Non-networked","CCS1","1","","","Hyatt Place South Bend (hotel)."),
 c("2560 Garfield","1614127","Coming Soon","No","IONNA","CCS1, NACS (Tesla)","5","","6","IONNA Gary Rechargery Relay: CCS1 x3 + NACS x2. Open 24/7."),
 c("3105 S Doyle","568373","Coming Soon","No","Non-networked","CCS1","2","","21","Flying J #304. Rd.1 NEVI Award. Open 24/7."),
-c("3423 Broadway","600409","Available (Operational)","Yes","EV Connect","CCS1","1","~45 kW observed","4","LIVE on PlugShare: no Coming Soon label, no Report-as-Available link, user photo of active charge (45 kW). CANDIDATE to flip to Operational in master_Data.csv."),
 c("355 N Main St Cloverdale","1090335","Coming Soon","No","Non-networked","CCS1","1","","","Future Francis Energy site, GOEVIN, due 12/31/2026 (Casey's Cloverdale)."),
 c("3620 Commerce","1090370","Coming Soon","No","Non-networked","CCS1","1","","","Future Heartland Charging Services site, GOEVIN, due 12/31/2026 (Woodland Plaza)."),
 c("3790 South St","1651717","Coming Soon","No","IONNA","CCS1, NACS (Tesla)","8","","","IONNA Lafayette @ Wawa: CCS1 x4 + NACS x4. Open 24/7."),
@@ -38,12 +37,10 @@ c("8300 E 96th St","1595092","Coming Soon","No","Walmart EV Charging","NACS (Tes
 c("834 Highland St","1623182","Coming Soon","No","Non-networked","CCS1","2","","0","Hammond City Hall (Government). Free parking."),
 c("899 E Main St","1090484","Coming Soon","No","Non-networked","CCS1","1","","0","Marathon Greenwood. Village Pantry LLC award, GOEVIN, due 12/31/2026."),
 c("939 IL-49","652906","Coming Soon","No","Non-networked","CCS1","4","","0","Phillips 66 Casey IL. Meyer Oil Rd.1 NEVI Award $854,641. Open 24/7."),
-c("4607 National Rd","","Not found on PlugShare","Not found","","","","","","Not found on PlugShare as of 2026-06-05 (user-verified; Wetzel CDJR, Richmond IN)."),
 c("10619 9A Rd","1090403","Coming Soon","No","Pilot/EVgo (non-networked)","CCS1","1","","1","Pilot #198 Plymouth. Future Pilot/EVgo site, GOEVIN, due 12/31/2026. May 2026: construction nearly complete but not yet powered."),
 c("2640 North 600 West","1090404","Available (Operational)","Yes","GM Energy / Pilot Flying J","CCS","6 (4 avail/1 in-use/1 unavail)","350","11","LIVE on PlugShare: CCS 350 kW, actively used (June 2026 sessions 143-303 kW), no Coming Soon label. CANDIDATE to flip to Operational in master_Data.csv."),
 c("4403 IN-32","568366","Coming Soon","No","GM Energy (non-networked)","CCS1","2","","5","Pilot #247 Crawfordsville. GM Energy Network. GOEVIN, due 12/31/2026; no construction per 2025 reviews."),
 c("6424 Brick Rd","568376","Coming Soon","No","GM Energy (non-networked)","CCS1","2","","6","Pilot #35 South Bend. GM Energy Network. GOEVIN, due 12/31/2026; no visible progress May 2026."),
-c("18011 Colorado St","","Not found on PlugShare","Not found","","","","","","Not found on PlugShare as of 2026-06-05 (user-verified; Pilot #448 Hebron)."),
 c("5300 South State Rte 3","","Not found on PlugShare","Not found","","","","","","Not found on PlugShare as of 2026-06-05 (user-verified; Pilot Travel Centers, Spiceland).")
 )
 VERIF <- as.data.frame(.rows, stringsAsFactors = FALSE)

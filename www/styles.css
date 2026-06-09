@@ -114,3 +114,53 @@ table.dataTable tbody tr.op-row-green td:first-child{
 .btn-gold:hover{background:var(--gold-d);color:var(--navy-dark)}
 .about-pane h4{color:var(--navy-dark);margin-top:1.1rem;font-size:1rem}
 .about-pane code{font-size:.78rem;background:#F0F2F7;color:#B1003E;padding:2px 5px;border-radius:3px}
+
+/* ============================================================================
+   Login gate — INDOT-themed full-screen OVERLAY (covers the app until sign-in)
+   No-flash strategy: the overlay is in the static HTML and visible BY DEFAULT, and
+   the real app is hidden until the <body> gets the `app-authed` class (added by the
+   server after login). So the app is never shown before authentication.
+   ============================================================================ */
+/* Before login: hide the app, show the overlay. */
+body:not(.app-authed) .navbar,
+body:not(.app-authed) .bslib-page-navbar > .navbar,
+body:not(.app-authed) .bslib-sidebar-layout,
+body:not(.app-authed) main,
+body:not(.app-authed) .tab-content{ visibility:hidden !important; }
+/* After login: hide the overlay entirely. */
+body.app-authed #login-overlay{ display:none !important; }
+
+.login-wrap{position:fixed;inset:0;z-index:100000;display:flex;align-items:center;
+  justify-content:center;padding:24px;
+  background:linear-gradient(135deg,var(--navy-dark) 0%,var(--navy) 55%,#0a4aa0 100%);
+  font-family:Inter,'Segoe UI',Arial,sans-serif}
+.login-card{width:100%;max-width:540px;background:#fff;border-radius:18px;
+  box-shadow:0 22px 60px rgba(0,0,0,.40);overflow:hidden;border-top:7px solid var(--gold)}
+.login-logos{display:flex;align-items:center;justify-content:center;gap:34px;
+  padding:34px 30px 10px}
+.login-logo{height:92px;width:auto;object-fit:contain}
+.login-title{text-align:center;font-size:2rem;font-weight:800;color:var(--navy-dark);
+  margin-top:10px;letter-spacing:-.2px}
+.login-sub{text-align:center;font-size:1.02rem;color:var(--navy);font-weight:600;
+  margin-top:4px}
+.login-body{padding:24px 40px 34px}
+.login-label{display:block;font-size:.95rem;font-weight:700;color:var(--navy-dark);
+  margin:16px 0 6px}
+.login-body .form-control{border-radius:11px;border:1.5px solid var(--border);
+  padding:13px 15px;font-size:1.08rem}
+.login-body .form-control:focus{border-color:var(--navy);box-shadow:0 0 0 3px rgba(0,47,108,.14)}
+.login-btn{margin-top:24px;background:var(--navy);color:#fff;font-weight:700;border:none;
+  padding:14px;border-radius:12px;font-size:1.18rem;letter-spacing:.3px}
+.login-btn:hover{background:var(--navy-dark);color:#fff}
+.login-error{background:#fdecea;border:1px solid #f5c6cb;color:#a4262c;border-radius:9px;
+  padding:11px 14px;font-size:1rem;font-weight:600;margin-top:18px;text-align:center}
+.login-foot{text-align:center;font-size:.9rem;color:var(--muted);margin-top:22px;
+  letter-spacing:.3px}
+@media(max-width:560px){.login-card{max-width:100%}.login-logos{gap:20px}
+  .login-logo{height:66px}.login-title{font-size:1.6rem}}
+
+/* Logout button in the navbar (upper right) */
+.logout-btn{background:var(--gold);color:var(--navy-dark)!important;border:none;font-weight:700;
+  margin:6px 10px 6px 0;border-radius:8px;padding:5px 14px}
+.logout-btn:hover{background:var(--gold-d);color:var(--navy-dark)!important}
+.navbar .nav-item:has(.logout-btn){display:flex;align-items:center}
