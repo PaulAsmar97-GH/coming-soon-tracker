@@ -81,6 +81,7 @@ build_base <- function() {
       master_operational = cs$data_source[i] == "Other_Operational_ComingSoon",
       network = ifelse(is.na(cs$network[i]) || cs$network[i] == "", gv(vi, "network"), cs$network[i]),
       plugs = gv(vi, "plugs"), chargers = gv(vi, "chargers"), notes = gv(vi, "notes"),
+      open_date = if ("open_date" %in% names(cs)) as.character(cs$open_date[i]) else "",
       verified = if (!is.na(vi)) "Yes" else "", stringsAsFactors = FALSE)
   }))
 }
@@ -298,14 +299,16 @@ make_popup <- function(r) {
         <span style='display:inline-flex;align-items:center;gap:5px;background:%s;color:#fff;padding:3px 11px;border-radius:999px;font-size:11px;font-weight:800;letter-spacing:.3px'>%s%s</span>
       </div>
       %s
-      <div style='margin-top:6px'>%s%s%s%s</div>
+      <div style='margin-top:6px'>%s%s%s%s%s</div>
       %s%s
     </div>",
     svg_icon("pin", r$color, 22), navy, esc(r$station_name), esc(r$address),
     r$color, svg_icon("check", "#ffffff", 12), esc(toupper(r$disp)),
     plugchips,
-    row("network", "Network", r$network), row("plug", "Chargers", r$chargers),
-    row("id", "PlugShare ID", r$location_id), row("check", "Verified", r$verified_date),
+    row("network", "Network", r$network), row("plug", "Ports", r$chargers),
+    row("id", "PlugShare ID", r$location_id),
+    row("check", "Open date", if (!is.null(r$open_date)) r$open_date else ""),
+    row("check", "Verified", r$verified_date),
     notes, cta)
 }
 
@@ -372,7 +375,7 @@ main_ui <- page_navbar(
       card_header(tags$span("Editable station log — saved to SQLite, shared across users"),
         tags$span(class = "ms-auto", downloadButton("dl_csv", "Export CSV", class = "btn btn-sm btn-outline-primary"))),
       div(class = "p-2",
-        helpText("Double-click PlugShare status / Operational / Network / Chargers / Notes to edit."),
+        helpText("Double-click PlugShare status / Operational / Network / Ports / Notes to edit."),
         withSpinner(DTOutput("tbl"), color = INDOT$navy, type = 8)))),
 
   nav_panel(tagList(bs_icon("exclamation-triangle-fill"), " Review"),
@@ -503,7 +506,7 @@ server <- function(input, output, session) {
 
   merged <- reactive({
     m <- BASE[, c("station_id","station_name","address","state","lat","lon",
-                  "location_id","plugshare_url","master_operational")]
+                  "location_id","plugshare_url","master_operational","open_date")]
     m <- dplyr::left_join(m, rv$track, by = "station_id")
     if (!"review_flag" %in% names(m)) m$review_flag <- ""
     m$review_flag[is.na(m$review_flag)] <- ""
@@ -591,12 +594,12 @@ server <- function(input, output, session) {
       "<span style='color:#999'>not listed</span>")
     df$plugshare_url <- NULL
     names(df) <- c("station_id","Station","State","Status","PlugShare status","Operational",
-                   "Network","Chargers","Notes","PlugShare")
+                   "Network","Ports","Notes","PlugShare")
     df
   })
   output$tbl <- renderDT({
     df <- dt_df()
-    ed <- which(names(df) %in% c("PlugShare status","Operational","Network","Chargers","Notes")) - 1
+    ed <- which(names(df) %in% c("PlugShare status","Operational","Network","Ports","Notes")) - 1
     op_col <- which(names(df) == "Operational") - 1  # 0-based column index for the JS callback
     # Tag OPERATIONAL rows with a CSS class via rowCallback. A class (styled with !important in
     # styles.css) wins permanently over DataTables' hover/stripe styles — so the whole row stays
@@ -612,7 +615,7 @@ server <- function(input, output, session) {
     dt
   }, server = FALSE)
   field_map <- c("PlugShare status"="ps_status","Operational"="operational",
-                 "Network"="network","Chargers"="chargers","Notes"="notes")
+                 "Network"="network","Ports"="chargers","Notes"="notes")
   observeEvent(input$tbl_cell_edit, {
     info <- input$tbl_cell_edit; df <- dt_df(); cn <- names(df)[info$col + 1]
     if (cn %in% names(field_map)) {
@@ -626,9 +629,9 @@ server <- function(input, output, session) {
     content = function(file) {
       m <- merged()
       out <- m[, c("station_name","address","state","disp","ps_status","operational",
-                   "network","plugs","chargers","notes","location_id","plugshare_url","last_checked")]
+                   "network","plugs","chargers","open_date","notes","location_id","plugshare_url","last_checked")]
       names(out) <- c("Station","Address","State","Status","PlugShare_Status","Operational",
-                      "Network","Plugs","Chargers","Notes","PlugShare_ID","PlugShare_URL","Last_Checked")
+                      "Network","Plugs","Ports","Open_Date","Notes","PlugShare_ID","PlugShare_URL","Last_Checked")
       write.csv(out, file, row.names = FALSE)
     })
 
@@ -828,8 +831,10 @@ server <- function(input, output, session) {
           span(class = paste("ps-status", paste0("st-", s$cls)), s$disp)),
       div(class = "ps-body",
         if (!is.null(plugs)) div(style = "margin-bottom:8px", plugs),
-        line("Network", s$network), line("Chargers", s$chargers),
-        line("PlugShare ID", s$location_id), line("Verified", s$verified_date),
+        line("Network", s$network), line("Ports", s$chargers),
+        line("PlugShare ID", s$location_id),
+        line("Open date", if (!is.null(s$open_date)) s$open_date else ""),
+        line("Verified", s$verified_date),
         line("Last live check", s$last_checked),
         if (!is.na(s$notes) && s$notes != "") div(class = "ps-note", s$notes),
         if (s$location_id != "")
