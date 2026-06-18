@@ -157,6 +157,34 @@ confirm_operational <- function(id) {
             params = list(as.character(Sys.time()), as.character(Sys.time()), id))
 }
 
+# ---- Shared Status API integration (the "post" side) ------------------------
+# When a station is confirmed operational here, ALSO push it to the shared status
+# API so the Scenario Analysis tool can read it on refresh and move the station
+# into its Post-March 2026 layer. Set these as env vars (never hard-code):
+#   STATUS_API_URL    e.g. https://nevi-status-api.onrender.com
+#   STATUS_API_TOKEN  the shared write secret (same value set on the Render API)
+STATUS_API_URL   <- Sys.getenv("STATUS_API_URL",   "")
+STATUS_API_TOKEN <- Sys.getenv("STATUS_API_TOKEN", "")
+
+# Push one confirmed-operational station to the API. Safe no-op if the URL is not
+# configured, and wrapped in tryCatch so an API hiccup never breaks the Tracker.
+post_operational <- function(station_id, address, open_date = "") {
+  if (!nzchar(STATUS_API_URL)) return(invisible(FALSE))   # not configured -> skip
+  tryCatch({
+    request(paste0(STATUS_API_URL, "/confirm")) |>        # build the endpoint URL
+      req_method("POST") |>                               # we are WRITING
+      req_headers(`X-API-Token` = STATUS_API_TOKEN) |>    # prove we're allowed
+      req_body_json(list(                                 # the JSON payload
+        station_id = station_id, address = address,
+        open_date = open_date, confirmed_by = "tracker")) |>
+      req_timeout(15) |>
+      req_perform()                                       # send it
+    TRUE
+  }, error = function(e) {
+    message("Status API push failed: ", conditionMessage(e)); FALSE
+  })
+}
+
 # ---- PlugShare status reader ------------------------------------------------
 # The authoritative fields (coming_soon / "status":"OPERATIONAL") live behind
 # PlugShare's authenticated JSON API (401 without a paid key), so they are NOT in
@@ -747,10 +775,13 @@ server <- function(input, output, session) {
   for (sid in BASE$station_id) local({
     id <- sid
     observeEvent(input[[paste0("confirm_", id)]], {
-      nm <- merged()$station_name[merged()$station_id == id][1]
-      confirm_operational(id); rv$track <- read_tracking()
+      row <- merged()[merged()$station_id == id, ][1, ]   # the confirmed station's row
+      nm  <- row$station_name
+      confirm_operational(id); rv$track <- read_tracking() # existing: save locally
+      post_operational(id, row$address,                    # NEW: push to the shared API
+                       if (!is.null(row$open_date)) row$open_date else "")
       showNotification(HTML(paste0("<b>", htmlEscape(nm), "</b> confirmed Operational.<br>",
-        "<span style='font-size:11px'>Saved to the tracker — ",
+        "<span style='font-size:11px'>Saved to the tracker &amp; pushed to the status API — ",
         "promote to master_Data.csv after review.</span>")),
         type = "message", duration = 8)
     }, ignoreInit = TRUE)
