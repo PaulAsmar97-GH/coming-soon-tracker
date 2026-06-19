@@ -27,9 +27,16 @@ find_file <- function(name) {
 if (!dir.exists("data")) dir.create("data")
 DB_PATH <- Sys.getenv("TRACKER_DB", file.path("data", "tracker_store.sqlite"))
 
+# Shared status API (Render) — defined up here (before build_base) because we also
+# re-hydrate user-added stations FROM the API at startup. Never hard-code; env vars:
+#   STATUS_API_URL    e.g. https://nevi-status-api.onrender.com
+#   STATUS_API_TOKEN  the shared write secret (same value set on the Render API)
+STATUS_API_URL   <- Sys.getenv("STATUS_API_URL",   "")
+STATUS_API_TOKEN <- Sys.getenv("STATUS_API_TOKEN", "")
+
 INDOT <- list(navy = "#002F6C", navy_dark = "#001A40", gold = "#FFC72C",
               green = "#2E7D32", teal = "#17A2B8", red = "#DC3545", gray = "#787878",
-              amber = "#E8910C")
+              amber = "#E8910C", newcs = "#7E57C2")   # violet = user-added "New Coming-Soon"
 
 # ---- Access credentials (shared login gate) --------------------------------
 # A single shared username/password gates the whole app. Defaults are provided so it
@@ -40,6 +47,126 @@ AUTH_PASS <- Sys.getenv("TRACKER_PASS", "INDOTcomingsoon?!2026")
 `%||%` <- function(a, b) if (is.null(a) || length(a) == 0) b else a
 
 slugify <- function(x) tolower(gsub("(^-|-$)", "", gsub("[^A-Za-z0-9]+", "-", trimws(x))))
+
+# ---- Custom (user-added) stations -------------------------------------------
+# Stations entered through the "Add Station" form are stored in their OWN table so they
+# survive restarts, then folded into the station universe by build_base(). From that
+# point a custom station behaves exactly like a master_Data.csv Coming Soon site: shown
+# on the map, scanned by the live check, and flagged for review when it goes operational.
+CUSTOM_COLS <- c("station_id","station_name","address","state","lat","lon",
+                 "location_id","network","plugs","chargers","open_date","notes","added_at")
+ensure_custom_table <- function(con) {
+  if (!dbExistsTable(con, "custom_stations")) {
+    empty <- as.data.frame(setNames(rep(list(character(0)), length(CUSTOM_COLS)), CUSTOM_COLS),
+                           stringsAsFactors = FALSE)
+    dbWriteTable(con, "custom_stations", empty)
+  }
+}
+read_custom_stations <- function() {
+  con <- dbConnect(SQLite(), DB_PATH); on.exit(dbDisconnect(con))
+  ensure_custom_table(con); dbReadTable(con, "custom_stations")
+}
+add_custom_station <- function(rec) {
+  con <- dbConnect(SQLite(), DB_PATH); on.exit(dbDisconnect(con))
+  ensure_custom_table(con); dbAppendTable(con, "custom_stations", rec[, CUSTOM_COLS])
+}
+custom_exists <- function(id) {
+  con <- dbConnect(SQLite(), DB_PATH); on.exit(dbDisconnect(con)); ensure_custom_table(con)
+  nrow(dbGetQuery(con, "SELECT 1 FROM custom_stations WHERE station_id = ? LIMIT 1",
+                  params = list(id))) > 0
+}
+# Remove a custom station entirely: from its own table AND the tracking overlay.
+delete_custom_station <- function(id) {
+  con <- dbConnect(SQLite(), DB_PATH); on.exit(dbDisconnect(con))
+  dbExecute(con, "DELETE FROM custom_stations WHERE station_id = ?", params = list(id))
+  dbExecute(con, "DELETE FROM tracking WHERE station_id = ?",        params = list(id))
+}
+# Update an existing custom station's editable fields (used by the Edit dialog).
+update_custom_station <- function(id, f) {
+  con <- dbConnect(SQLite(), DB_PATH); on.exit(dbDisconnect(con))
+  dbExecute(con, "UPDATE custom_stations SET station_name=?, state=?, lat=?, lon=?,
+                  location_id=?, network=?, plugs=?, chargers=?, open_date=?, notes=? WHERE station_id=?",
+            params = list(f$station_name, f$state, f$lat, f$lon, f$location_id, f$network,
+                          f$plugs, f$chargers, f$open_date, f$notes, id))
+  # keep the tracking overlay's mutable fields in sync with the edit
+  dbExecute(con, "UPDATE tracking SET network=?, plugs=?, chargers=?, notes=?, updated_at=? WHERE station_id=?",
+            params = list(f$network, f$plugs, f$chargers, f$notes, as.character(Sys.time()), id))
+}
+# Insert a fresh tracking row for a runtime-added station (Coming Soon, no review flag),
+# so the merged() left-join has its mutable fields immediately — without a restart.
+seed_tracking <- function(rec) {
+  con <- dbConnect(SQLite(), DB_PATH); on.exit(dbDisconnect(con))
+  row <- data.frame(station_id = rec$station_id, ps_status = "Coming Soon", operational = "",
+    network = rec$network, plugs = rec$plugs, chargers = rec$chargers, notes = rec$notes,
+    verified = "", verified_date = "", updated_at = as.character(Sys.time()),
+    last_checked = "", review_flag = "", review_at = "", stringsAsFactors = FALSE)
+  dbAppendTable(con, "tracking", row)
+}
+# Map a custom_stations data.frame onto the BASE column layout used everywhere else.
+custom_to_base <- function(cu) {
+  if (is.null(cu) || nrow(cu) == 0) return(NULL)
+  nz  <- function(x) ifelse(is.na(x), "", as.character(x))
+  loc <- trimws(nz(cu$location_id))
+  data.frame(
+    station_id = cu$station_id, station_name = nz(cu$station_name), address = nz(cu$address),
+    state = nz(cu$state),
+    lat = suppressWarnings(as.numeric(cu$lat)), lon = suppressWarnings(as.numeric(cu$lon)),
+    location_id = loc,
+    plugshare_url = ifelse(nzchar(loc), paste0("https://www.plugshare.com/location/", loc), ""),
+    ps_status = "Coming Soon", operational = "", master_operational = FALSE,
+    network = nz(cu$network), plugs = nz(cu$plugs), chargers = nz(cu$chargers),
+    notes = nz(cu$notes), open_date = nz(cu$open_date), verified = "", is_custom = TRUE,
+    stringsAsFactors = FALSE)
+}
+
+# ---- Custom-station API client (the DURABLE store on the Render disk) ---------
+# The local SQLite is wiped whenever Connect Cloud restarts the container, so the
+# authoritative copy of user-added stations lives on the Render API's persistent
+# disk. The Tracker WRITES through to the API on save/edit/delete, and on startup
+# RE-HYDRATES its local table from the API — so added stations survive restarts and
+# are shared across everyone. Every call is a safe no-op if the API is unreachable.
+api_list_stations <- function() {
+  if (!nzchar(STATUS_API_URL)) return(NULL)
+  tryCatch({
+    resp <- request(paste0(STATUS_API_URL, "/stations")) |> req_timeout(15) |> req_perform()
+    st <- resp_body_json(resp, simplifyVector = FALSE)$stations
+    if (is.null(st) || length(st) == 0) return(data.frame())
+    do.call(rbind, lapply(st, function(s)
+      as.data.frame(lapply(s, function(v) if (is.null(v)) "" else as.character(v)),
+                    stringsAsFactors = FALSE)))
+  }, error = function(e) { message("Station API list failed: ", conditionMessage(e)); NULL })
+}
+api_save_station <- function(rec) {                       # add or update (upsert)
+  if (!nzchar(STATUS_API_URL)) return(invisible(FALSE))
+  tryCatch({
+    request(paste0(STATUS_API_URL, "/stations")) |>
+      req_method("POST") |> req_headers(`X-API-Token` = STATUS_API_TOKEN) |>
+      req_body_json(as.list(rec[1, ])) |> req_timeout(15) |> req_perform()
+    TRUE
+  }, error = function(e) { message("Station API save failed: ", conditionMessage(e)); FALSE })
+}
+api_delete_station <- function(id) {
+  if (!nzchar(STATUS_API_URL)) return(invisible(FALSE))
+  tryCatch({
+    request(paste0(STATUS_API_URL, "/stations")) |>
+      req_method("DELETE") |> req_headers(`X-API-Token` = STATUS_API_TOKEN) |>
+      req_body_json(list(station_id = id)) |> req_timeout(15) |> req_perform()
+    TRUE
+  }, error = function(e) { message("Station API delete failed: ", conditionMessage(e)); FALSE })
+}
+# Mirror the durable API list into the local table at startup (API is the source of
+# truth). If the API is unreachable, keep whatever is local — never wipe blindly.
+sync_custom_from_api <- function() {
+  remote <- api_list_stations()
+  if (is.null(remote)) return(invisible(FALSE))           # unreachable -> leave local as-is
+  con <- dbConnect(SQLite(), DB_PATH); on.exit(dbDisconnect(con)); ensure_custom_table(con)
+  dbExecute(con, "DELETE FROM custom_stations")
+  if (nrow(remote) > 0) {
+    keep <- intersect(CUSTOM_COLS, names(remote))
+    dbAppendTable(con, "custom_stations", remote[, keep, drop = FALSE])
+  }
+  invisible(TRUE)
+}
 
 # ---- base data from master + verifications ----------------------------------
 build_base <- function() {
@@ -66,7 +193,7 @@ build_base <- function() {
   cs <- md %>% filter(state %in% c("IN","IL","KY","MI","OH"),
                       data_source %in% c("Coming_Soon","Other_Operational_ComingSoon"))
   gv <- function(vi, col) if (!is.na(vi)) VERIF[[col]][vi] else ""
-  do.call(rbind, lapply(seq_len(nrow(cs)), function(i) {
+  master_df <- do.call(rbind, lapply(seq_len(nrow(cs)), function(i) {
     a <- cs$address[i]; vi <- verif_idx(a); vid <- gv(vi, "id")
     data.frame(
       station_id = slugify(a), station_name = cs$station_name[i], address = a, state = cs$state[i],
@@ -82,9 +209,17 @@ build_base <- function() {
       network = ifelse(is.na(cs$network[i]) || cs$network[i] == "", gv(vi, "network"), cs$network[i]),
       plugs = gv(vi, "plugs"), chargers = gv(vi, "chargers"), notes = gv(vi, "notes"),
       open_date = if ("open_date" %in% names(cs)) as.character(cs$open_date[i]) else "",
-      verified = if (!is.na(vi)) "Yes" else "", stringsAsFactors = FALSE)
+      verified = if (!is.na(vi)) "Yes" else "", is_custom = FALSE, stringsAsFactors = FALSE)
   }))
+  # Fold in any user-added (custom) stations so they are first-class members.
+  cu <- custom_to_base(read_custom_stations())
+  if (!is.null(cu)) {
+    cu <- cu[!cu$station_id %in% master_df$station_id, , drop = FALSE]   # de-dupe by id
+    if (nrow(cu) > 0) master_df <- rbind(master_df, cu[, names(master_df)])
+  }
+  master_df
 }
+sync_custom_from_api()   # re-hydrate local custom stations from the durable API first
 BASE <- build_base()
 
 # ---- SQLite store -----------------------------------------------------------
@@ -171,10 +306,7 @@ reset_review <- function(id) {
 # When a station is confirmed operational here, ALSO push it to the shared status
 # API so the Scenario Analysis tool can read it on refresh and move the station
 # into its Post-March 2026 layer. Set these as env vars (never hard-code):
-#   STATUS_API_URL    e.g. https://nevi-status-api.onrender.com
-#   STATUS_API_TOKEN  the shared write secret (same value set on the Render API)
-STATUS_API_URL   <- Sys.getenv("STATUS_API_URL",   "")
-STATUS_API_TOKEN <- Sys.getenv("STATUS_API_TOKEN", "")
+#   STATUS_API_URL / STATUS_API_TOKEN  (now defined near the top of this file).
 
 # Push one confirmed-operational station to the API. Safe no-op if the URL is not
 # configured, and wrapped in tryCatch so an API hiccup never breaks the Tracker.
@@ -257,7 +389,7 @@ isTRUE_vec <- function(x) !is.na(x) & x
 status_class <- function(op, ps) ifelse(op == "Yes", "op",
   ifelse(grepl("Repair", ps), "ur", ifelse(grepl("Not found", ps), "nf", "cs")))
 status_color <- function(cls) c(op = INDOT$green, cs = INDOT$teal, nf = INDOT$gray,
-                                ur = INDOT$red, rv = INDOT$amber)[cls]
+                                ur = INDOT$red, rv = INDOT$amber, nc = INDOT$newcs)[cls]
 status_label <- function(op, ps) ifelse(op == "Yes", "Operational",
   ifelse(ps == "", "Coming Soon", ps))
 
@@ -376,13 +508,15 @@ theme_app <- bs_theme(version = 5, bootswatch = "flatly",
   info = INDOT$teal, danger = INDOT$red,
   base_font = font_google("Inter"), heading_font = font_google("Inter"), font_scale = 0.95)
 
-kpi_row <- function() layout_columns(col_widths = c(2,2,2,2,2,2), fill = FALSE,
+kpi_row <- function() layout_columns(col_widths = NULL, fill = FALSE,
   value_box("Tracked", textOutput("kpi_total", inline = TRUE),
             showcase = bs_icon("ev-station-fill"), theme = value_box_theme(bg = INDOT$navy, fg = "white")),
   value_box("Operational", textOutput("kpi_op", inline = TRUE),
             showcase = bs_icon("check-circle-fill"), theme = value_box_theme(bg = INDOT$green, fg = "white")),
   value_box("Coming Soon", textOutput("kpi_cs", inline = TRUE),
             showcase = bs_icon("clock-fill"), theme = value_box_theme(bg = INDOT$teal, fg = "white")),
+  value_box("New Coming-Soon", textOutput("kpi_nc", inline = TRUE),
+            showcase = bs_icon("plus-circle-fill"), theme = value_box_theme(bg = INDOT$newcs, fg = "white")),
   value_box("Needs Review", textOutput("kpi_review", inline = TRUE),
             showcase = bs_icon("exclamation-triangle-fill"), theme = value_box_theme(bg = INDOT$amber, fg = "white")),
   value_box("Under Repair", textOutput("kpi_ur", inline = TRUE),
@@ -467,6 +601,63 @@ main_ui <- page_navbar(
         card_body(padding = 0,
           withSpinner(leafletOutput("ps_map", height = "calc(100vh - 180px)"),
                       color = INDOT$navy, type = 8))))),
+
+  nav_panel(tagList(bs_icon("plus-circle-fill"), " Add Station"),
+    layout_columns(col_widths = c(7, 5),
+      card(full_screen = TRUE,
+        card_header(tags$span(tags$b("Add a new Coming Soon station")),
+          tags$span(class = "ms-auto muted", "Saved to the tracker database")),
+        card_body(fillable = FALSE, class = "addform",
+          div(class = "addform-intro",
+            svg_to_tag("note", INDOT$navy, 16),
+            tags$span("Enter the details from the station's PlugShare page. Fields marked ",
+              tags$span(class = "req", "*"), " are required. Once saved, the station appears on ",
+              "the map and is watched by the live check — when PlugShare shows it operational, ",
+              "it is flagged for review automatically.")),
+          tags$div(class = "form-section-label", "Identity"),
+          layout_columns(col_widths = c(6, 6),
+            textInput("ns_name", HTML('Station name <span class="req">*</span>'),
+                      placeholder = "e.g. Pilot Travel Center"),
+            textInput("ns_address", HTML('Street address <span class="req">*</span>'),
+                      placeholder = "e.g. 123 Main St, Kokomo, IN 46901")),
+          layout_columns(col_widths = c(4, 4, 4),
+            selectInput("ns_state", HTML('State <span class="req">*</span>'),
+                        choices = c("IN","IL","KY","MI","OH")),
+            numericInput("ns_lat", HTML('Latitude <span class="req">*</span>'),
+                         value = NA, min = -90, max = 90, step = 0.000001),
+            numericInput("ns_lon", HTML('Longitude <span class="req">*</span>'),
+                         value = NA, min = -180, max = 180, step = 0.000001)),
+          tags$div(class = "form-section-label", "PlugShare & charging"),
+          layout_columns(col_widths = c(6, 6),
+            textInput("ns_psid", "PlugShare location ID", placeholder = "e.g. 1090403"),
+            textInput("ns_network", "Network", placeholder = "e.g. GM Energy, EVgo, Tesla")),
+          layout_columns(col_widths = c(4, 4, 4),
+            textInput("ns_plugs", "Connectors", placeholder = "e.g. CCS, NACS"),
+            textInput("ns_chargers", "Ports / chargers", placeholder = "e.g. 4"),
+            textInput("ns_open", "Expected open date", placeholder = "e.g. 2026-09")),
+          textAreaInput("ns_notes", "Notes", height = "80px",
+                        placeholder = "Anything useful for the next reviewer…"),
+          uiOutput("ns_msg"),
+          div(class = "addform-actions",
+            actionButton("ns_save", tagList(bs_icon("save"), " Save to tracker database"),
+                         class = "btn btn-gold"),
+            actionButton("ns_clear", "Clear form", class = "btn btn-outline-secondary")))),
+      card(full_screen = TRUE,
+        card_header(tagList(bs_icon("info-circle"), " Where to find these")),
+        card_body(fillable = FALSE, class = "addhelp-body",
+          tags$div(class = "addhelp",
+            tags$p(tags$b("PlugShare location ID"), " — open the station on ",
+              tags$a(href = "https://www.plugshare.com", target = "_blank", rel = "noopener",
+                     "plugshare.com"), "; the number at the end of the URL ",
+              tags$code(".../location/1090403"), " is the ID. Adding it lets the live check ",
+              "watch the station automatically."),
+            tags$p(tags$b("Latitude / longitude"), " — right-click the spot in Google Maps and ",
+              "click the coordinates to copy them (e.g. ", tags$code("41.343, -86.310"), ")."),
+            tags$p(tags$b("Network · connectors · ports"), " — read these off the PlugShare ",
+              "listing (the network badge, the plug types, and the number of stalls).")),
+          tags$hr(),
+          tags$div(class = "form-section-label", "Recently added"),
+          uiOutput("ns_recent"))))),
 
   nav_spacer(),
   nav_item(
@@ -585,10 +776,14 @@ server <- function(input, output, session) {
   })
 
   rv <- reactiveValues(track = read_tracking())
+  # The station universe (identity rows). Starts as BASE — which already includes any
+  # custom stations loaded at startup — and grows when one is added at runtime, so the
+  # map/tracker/review update without a page reload.
+  stations_rv <- reactiveVal(BASE)
 
   merged <- reactive({
-    m <- BASE[, c("station_id","station_name","address","state","lat","lon",
-                  "location_id","plugshare_url","master_operational","open_date")]
+    m <- stations_rv()[, c("station_id","station_name","address","state","lat","lon",
+                  "location_id","plugshare_url","master_operational","open_date","is_custom")]
     m <- dplyr::left_join(m, rv$track, by = "station_id")
     if (!"review_flag" %in% names(m)) m$review_flag <- ""
     m$review_flag[is.na(m$review_flag)] <- ""
@@ -604,6 +799,12 @@ server <- function(input, output, session) {
     op_flag <- isTRUE_vec(m$master_operational)
     m$cls[op_flag] <- "op"
     m$disp[op_flag] <- "Operational"
+    # User-added stations still in plain Coming-Soon state get their own "New Coming-Soon"
+    # class (violet) — distinct from master Coming Soon, but they still flip to amber when
+    # flagged and green when confirmed (handled above, so this only catches the leftover cs).
+    nc_flag <- isTRUE_vec(m$is_custom) & m$cls == "cs"
+    m$cls[nc_flag] <- "nc"
+    m$disp[nc_flag] <- "New Coming Soon"
     m$color <- vapply(m$cls, status_color, character(1))
     m
   })
@@ -625,6 +826,7 @@ server <- function(input, output, session) {
   output$kpi_total <- renderText(nrow(merged()))
   output$kpi_op <- renderText({ m <- merged(); sum(m$cls == "op", na.rm = TRUE) })
   output$kpi_cs <- renderText({ m <- merged(); sum(m$cls == "cs", na.rm = TRUE) })
+  output$kpi_nc <- renderText({ m <- merged(); sum(m$cls == "nc", na.rm = TRUE) })
   output$kpi_ur <- renderText({ m <- merged(); sum(m$cls == "ur", na.rm = TRUE) })
   output$kpi_nf <- renderText({ m <- merged(); sum(m$cls == "nf", na.rm = TRUE) })
   output$last_check_txt <- renderText({
@@ -653,8 +855,9 @@ server <- function(input, output, session) {
         fillColor = m$color, fillOpacity = .9,
         popup = vapply(seq_len(nrow(m)), function(i) make_popup(m[i, ]), character(1)),
         label = lapply(m$station_name, HTML)) %>%
-        addLegend("topright", colors = c(INDOT$green, INDOT$teal, INDOT$red, INDOT$gray),
-          labels = c("Operational","Coming Soon","Under Repair","Not on PlugShare"),
+        addLegend("topright",
+          colors = c(INDOT$green, INDOT$teal, INDOT$newcs, INDOT$amber, INDOT$red, INDOT$gray),
+          labels = c("Operational","Coming Soon","New Coming-Soon","Needs Review","Under Repair","Not on PlugShare"),
           title = "Status", opacity = .9, className = "info legend status-legend")
     }
   })
@@ -903,10 +1106,12 @@ server <- function(input, output, session) {
     else NULL
     tagList(review_part, undo_part)
   })
-  # Confirm/dismiss handlers — registered ONCE per station id (the set is fixed at 35),
-  # so they never stack on re-renders. Each fires whenever its button is clicked.
-  for (sid in BASE$station_id) local({
-    id <- sid
+  # Confirm / dismiss / reset handlers, wired ONCE per station id (guarded by a registry
+  # so they never stack — and so a station ADDED at runtime can be wired on the fly).
+  wired_env <- new.env()
+  wire_station <- function(id) {
+    if (!is.null(wired_env[[id]])) return(invisible())
+    wired_env[[id]] <- TRUE
     observeEvent(input[[paste0("confirm_", id)]], {
       row <- merged()[merged()$station_id == id, ][1, ]   # the confirmed station's row
       nm  <- row$station_name
@@ -932,7 +1137,176 @@ server <- function(input, output, session) {
         "the Scenario tool drops it on its next refresh.</span>")),
         type = "warning", duration = 8)
     }, ignoreInit = TRUE)
+  }
+  for (sid in BASE$station_id) wire_station(sid)
+
+  # ---- Add Station form -----------------------------------------------------
+  ns_msg <- reactiveVal(NULL)
+  output$ns_msg <- renderUI({
+    m <- ns_msg(); if (is.null(m)) return(NULL)
+    div(class = paste0("ns-alert ns-", m$type), HTML(m$text))
   })
+  ns_reset_form <- function() {
+    updateTextInput(session, "ns_name", value = "")
+    updateTextInput(session, "ns_address", value = "")
+    updateNumericInput(session, "ns_lat", value = NA)
+    updateNumericInput(session, "ns_lon", value = NA)
+    updateTextInput(session, "ns_psid", value = "")
+    updateTextInput(session, "ns_network", value = "")
+    updateTextInput(session, "ns_plugs", value = "")
+    updateTextInput(session, "ns_chargers", value = "")
+    updateTextInput(session, "ns_open", value = "")
+    updateTextAreaInput(session, "ns_notes", value = "")
+  }
+  observeEvent(input$ns_clear, { ns_reset_form(); ns_msg(NULL) })
+  observeEvent(input$ns_save, {
+    g    <- function(x) trimws(as.character(x %||% ""))
+    name <- g(input$ns_name); addr <- g(input$ns_address); st <- g(input$ns_state)
+    lat  <- suppressWarnings(as.numeric(input$ns_lat))
+    lon  <- suppressWarnings(as.numeric(input$ns_lon))
+    miss <- c(if (!nzchar(name)) "Station name", if (!nzchar(addr)) "Street address",
+              if (!nzchar(st)) "State", if (is.na(lat)) "Latitude", if (is.na(lon)) "Longitude")
+    if (length(miss) > 0) {
+      ns_msg(list(type = "err", text = paste0("Please complete the required field(s): <b>",
+                  paste(miss, collapse = ", "), "</b>."))); return()
+    }
+    if (lat < -90 || lat > 90 || lon < -180 || lon > 180) {
+      ns_msg(list(type = "err",
+        text = "Latitude must be between -90 and 90, and longitude between -180 and 180.")); return()
+    }
+    id <- slugify(addr)
+    if (id %in% stations_rv()$station_id || custom_exists(id)) {
+      ns_msg(list(type = "err",
+        text = "A station with this address already exists in the tracker.")); return()
+    }
+    rec <- data.frame(station_id = id, station_name = name, address = addr, state = st,
+      lat = as.character(lat), lon = as.character(lon), location_id = g(input$ns_psid),
+      network = g(input$ns_network), plugs = g(input$ns_plugs), chargers = g(input$ns_chargers),
+      open_date = g(input$ns_open), notes = g(input$ns_notes),
+      added_at = as.character(Sys.time()), stringsAsFactors = FALSE)
+    ok <- tryCatch({ add_custom_station(rec); seed_tracking(rec); TRUE },
+                   error = function(e) { ns_msg(list(type = "err",
+                     text = paste("Save failed:", htmlEscape(conditionMessage(e))))); FALSE })
+    if (!ok) return()
+    api_save_station(rec)   # durable copy on the Render disk (survives restarts)
+    # Fold it into the live station universe NOW (no restart): map, tracker, live check.
+    brow <- custom_to_base(rec)
+    stations_rv(rbind(stations_rv(), brow[, names(stations_rv())]))
+    wire_station(id)
+    rv$track <- read_tracking()
+    ns_reset_form()
+    ns_msg(list(type = "ok", text = paste0("<b>", htmlEscape(name),
+      "</b> saved to the tracker database and added to the map. It will be flagged for ",
+      "review automatically when PlugShare shows it operational.")))
+    showNotification(HTML(paste0("<b>", htmlEscape(name), "</b> added to the tracker.")),
+                     type = "message", duration = 5)
+  })
+  output$ns_recent <- renderUI({
+    rv$track  # re-render after each add / edit / delete
+    cs <- read_custom_stations()
+    if (nrow(cs) == 0) return(div(class = "ns-empty", "No stations added yet."))
+    cs <- cs[order(cs$added_at, decreasing = TRUE), , drop = FALSE]
+    rows <- lapply(seq_len(nrow(cs)), function(i) {
+      r <- cs[i, ]
+      tags$tr(
+        tags$td(
+          tags$div(class = "ns-tname", r$station_name),   # tags$ auto-escapes; no htmlEscape
+          tags$div(class = "ns-taddr", r$address)),
+        tags$td(class = "ns-tc", r$state),
+        tags$td(class = "ns-tc", substr(as.character(r$added_at), 1, 10)),
+        tags$td(class = "ns-tactions",
+          actionButton(paste0("cedit_", r$station_id), bs_icon("pencil-square"),
+                       class = "btn btn-xs btn-edit", title = "Edit"),
+          actionButton(paste0("cdel_", r$station_id), bs_icon("trash3"),
+                       class = "btn btn-xs btn-del", title = "Delete")))
+    })
+    tags$table(class = "ns-table",
+      tags$thead(tags$tr(tags$th("Station"), tags$th("State"), tags$th("Added"), tags$th(""))),
+      tags$tbody(rows))
+  })
+
+  # Wire Edit/Delete handlers for each custom station (guarded, like wire_station),
+  # and re-run when the custom set changes so newly-added stations get wired too.
+  wired_custom <- new.env()
+  wire_custom <- function(id) {
+    if (!is.null(wired_custom[[id]])) return(invisible())
+    wired_custom[[id]] <- TRUE
+    # --- Delete: confirm, then remove from DB, map, and review queue ---
+    observeEvent(input[[paste0("cdel_", id)]], {
+      cs <- read_custom_stations(); r <- cs[cs$station_id == id, ]
+      nm <- if (nrow(r)) r$station_name[1] else id
+      showModal(modalDialog(title = "Delete station?",
+        tags$p(HTML(paste0("Remove <b>", htmlEscape(nm), "</b> from the tracker entirely? ",
+          "This deletes it from the database, the map, and the review queue — it cannot be undone."))),
+        footer = tagList(modalButton("Cancel"),
+          actionButton(paste0("cdelok_", id), "Delete", class = "btn btn-danger")),
+        easyClose = TRUE))
+    }, ignoreInit = TRUE)
+    observeEvent(input[[paste0("cdelok_", id)]], {
+      delete_custom_station(id); delete_operational(id)   # also clear API if ever confirmed
+      api_delete_station(id)                               # remove from the durable registry too
+      su <- stations_rv(); stations_rv(su[su$station_id != id, , drop = FALSE])
+      rv$track <- read_tracking(); removeModal()
+      showNotification("Station deleted.", type = "message", duration = 4)
+    }, ignoreInit = TRUE)
+    # --- Edit: open a dialog pre-filled with the station's fields ---
+    observeEvent(input[[paste0("cedit_", id)]], {
+      cs <- read_custom_stations(); r <- cs[cs$station_id == id, ]
+      if (!nrow(r)) return(); r <- r[1, ]
+      showModal(modalDialog(title = tagList(bs_icon("pencil-square"), " Edit station"), size = "l",
+        div(class = "addform",
+          layout_columns(col_widths = c(12),
+            textInput(paste0("e_name_", id), HTML('Station name <span class="req">*</span>'),
+                      value = r$station_name)),
+          layout_columns(col_widths = c(4, 4, 4),
+            selectInput(paste0("e_state_", id), "State", choices = c("IN","IL","KY","MI","OH"),
+                        selected = r$state),
+            textInput(paste0("e_lat_", id), HTML('Latitude <span class="req">*</span>'), value = r$lat),
+            textInput(paste0("e_lon_", id), HTML('Longitude <span class="req">*</span>'), value = r$lon)),
+          layout_columns(col_widths = c(6, 6),
+            textInput(paste0("e_psid_", id), "PlugShare location ID", value = r$location_id),
+            textInput(paste0("e_net_", id), "Network", value = r$network)),
+          layout_columns(col_widths = c(4, 4, 4),
+            textInput(paste0("e_plugs_", id), "Connectors", value = r$plugs),
+            textInput(paste0("e_chg_", id), "Ports / chargers", value = r$chargers),
+            textInput(paste0("e_open_", id), "Expected open date", value = r$open_date)),
+          textAreaInput(paste0("e_notes_", id), "Notes", value = r$notes, height = "70px"),
+          tags$div(class = "muted", style = "font-size:12px",
+            "Address can't be edited (it is the station's key). Delete and re-add to change it.")),
+        footer = tagList(modalButton("Cancel"),
+          actionButton(paste0("ceditok_", id), "Save changes", class = "btn btn-gold")),
+        easyClose = FALSE))
+    }, ignoreInit = TRUE)
+    observeEvent(input[[paste0("ceditok_", id)]], {
+      gg  <- function(s) trimws(as.character(input[[paste0(s, id)]] %||% ""))
+      nm  <- gg("e_name_"); lat <- suppressWarnings(as.numeric(gg("e_lat_")))
+      lon <- suppressWarnings(as.numeric(gg("e_lon_"))); st <- gg("e_state_")
+      if (!nzchar(nm) || is.na(lat) || is.na(lon)) {
+        showNotification("Name, latitude and longitude are required.", type = "error", duration = 5); return()
+      }
+      f <- list(station_name = nm, state = st, lat = as.character(lat), lon = as.character(lon),
+                location_id = gg("e_psid_"), network = gg("e_net_"), plugs = gg("e_plugs_"),
+                chargers = gg("e_chg_"), open_date = gg("e_open_"), notes = gg("e_notes_"))
+      update_custom_station(id, f)
+      cur <- read_custom_stations(); cr <- cur[cur$station_id == id, ]
+      if (nrow(cr)) api_save_station(cr[1, , drop = FALSE])   # push the edit to the durable API
+      # refresh this station's identity row in the live universe
+      su <- stations_rv(); i <- which(su$station_id == id)
+      if (length(i) == 1) {
+        su$station_name[i] <- nm; su$state[i] <- st
+        su$lat[i] <- lat; su$lon[i] <- lon
+        su$location_id[i] <- f$location_id
+        su$plugshare_url[i] <- if (nzchar(f$location_id))
+          paste0("https://www.plugshare.com/location/", f$location_id) else ""
+        su$network[i] <- f$network; su$open_date[i] <- f$open_date
+        stations_rv(su)
+      }
+      rv$track <- read_tracking(); removeModal()
+      showNotification(HTML(paste0("<b>", htmlEscape(nm), "</b> updated.")),
+                       type = "message", duration = 4)
+    }, ignoreInit = TRUE)
+  }
+  observe({ rv$track; for (cid in read_custom_stations()$station_id) wire_custom(cid) })
 
   # ---- PlugShare tab (click a marker → detail on the left + popup on the map) ----
   ps_selected <- reactiveVal(NULL)   # holds the clicked station_id (NULL = nothing selected yet)
@@ -962,8 +1336,8 @@ server <- function(input, output, session) {
         label = lapply(paste0("<b>", htmlEscape(all$station_name), "</b><br>",
                               htmlEscape(all$disp)), HTML)) %>%
       addLegend("topright",
-        colors = c(INDOT$green, INDOT$teal, INDOT$amber, INDOT$red, INDOT$gray),
-        labels = c("Operational","Coming Soon","Needs Review","Under Repair","Not on PlugShare"),
+        colors = c(INDOT$green, INDOT$teal, INDOT$newcs, INDOT$amber, INDOT$red, INDOT$gray),
+        labels = c("Operational","Coming Soon","New Coming-Soon","Needs Review","Under Repair","Not on PlugShare"),
         title = "Status", opacity = .9, className = "info legend status-legend") %>%
       fitBounds(IN_BBOX$xmin, IN_BBOX$ymin, IN_BBOX$xmax, IN_BBOX$ymax)
   })

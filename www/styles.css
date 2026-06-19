@@ -175,3 +175,60 @@ body.app-authed #login-overlay{ display:none !important; }
   margin:6px 10px 6px 0;border-radius:8px;padding:5px 14px}
 .logout-btn:hover{background:var(--gold-d);color:var(--navy-dark)!important}
 .navbar .nav-item:has(.logout-btn){display:flex;align-items:center}
+
+/* ---- Add Station form ---- */
+.req{color:#d32f2f;font-weight:700;margin-left:2px}
+.addform-intro{display:flex;gap:8px;align-items:flex-start;background:var(--bg);
+  border:1px solid var(--border);border-radius:8px;padding:10px 12px;margin-bottom:14px;
+  font-size:13px;color:var(--muted);line-height:1.45}
+.form-section-label{font-size:11px;font-weight:800;letter-spacing:.06em;text-transform:uppercase;
+  color:var(--navy);margin:14px 0 6px}
+.addform-actions{display:flex;gap:10px;margin-top:16px}
+.ns-alert{border-radius:8px;padding:10px 12px;margin-top:8px;font-size:13px;line-height:1.4}
+.ns-err{background:#fdeaec;color:#9b1c2b;border:1px solid #f4c7cd}
+.ns-ok{background:#e7f6ec;color:#1b5e20;border:1px solid #b6e3c4}
+.addhelp p{font-size:13px;color:var(--muted);margin:0 0 10px;line-height:1.5}
+.addhelp b{color:var(--navy-dark)}
+.ns-recent-item{border:1px solid var(--border);border-radius:8px;padding:8px 10px;margin-bottom:8px}
+.ns-recent-item .ns-rec-name{font-weight:700;color:var(--navy);font-size:14px}
+.ns-recent-item .muted{font-size:12px;color:var(--muted)}
+
+/* Tighten + beautify the Add Station form */
+.addform{max-width:920px;padding-bottom:10px}
+.addform .row{--bs-gutter-y:.45rem;margin-bottom:.45rem}
+.addform .shiny-input-container{width:100%!important;margin-bottom:0}
+.addform .form-section-label{font-size:12.5px;margin:18px 0 8px;padding-bottom:5px;
+  border-bottom:2px solid var(--gold)}
+.addform .form-section-label:first-of-type{margin-top:8px}
+.addform label.control-label,.addform .shiny-input-container>label{
+  font-size:13.5px;font-weight:600;color:var(--navy-dark);margin-bottom:4px}
+.addform .form-control,.addform select.form-select,.addform .selectize-input{
+  border-radius:8px;border:1px solid var(--border);font-size:14px;padding:9px 12px;
+  transition:border-color .12s ease, box-shadow .12s ease}
+.addform-intro{font-size:13.5px}
+.addform .form-control:focus,.addform select.form-select:focus,.addform .selectize-input.focus{
+  border-color:var(--navy);box-shadow:0 0 0 .18rem rgba(0,47,108,.12)}
+.addform .form-control::placeholder{color:#aab2bf}
+.addform textarea.form-control{min-height:62px;resize:vertical}
+.addhelp-body{padding-bottom:12px}
+
+/* Recently-added table (Indiana navy/gold) */
+.ns-empty{color:var(--muted);font-size:13px;padding:6px 2px}
+.ns-table{width:100%;border-collapse:separate;border-spacing:0;font-size:13px;
+  border:1px solid var(--border);border-radius:10px;overflow:hidden}
+.ns-table thead th{background:var(--navy);color:#fff;text-align:left;font-weight:700;
+  font-size:11px;letter-spacing:.04em;text-transform:uppercase;padding:8px 10px;
+  border-bottom:2px solid var(--gold)}
+.ns-table tbody td{padding:7px 10px;border-bottom:1px solid var(--border);vertical-align:middle}
+.ns-table tbody tr:last-child td{border-bottom:none}
+.ns-table tbody tr:nth-child(even){background:#f8fafc}
+.ns-table tbody tr:hover{background:#eef3f9}
+.ns-tname{font-weight:700;color:var(--navy);line-height:1.2}
+.ns-taddr{font-size:12px;color:var(--muted);margin-top:1px}
+.ns-tc{white-space:nowrap;color:var(--navy-dark)}
+.ns-tactions{text-align:right;white-space:nowrap}
+.btn-xs{padding:3px 7px;font-size:12px;border-radius:6px;line-height:1;margin-left:5px}
+.btn-edit{background:#fff;border:1px solid var(--navy);color:var(--navy)}
+.btn-edit:hover{background:var(--navy);color:#fff}
+.btn-del{background:#fff;border:1px solid #d32f2f;color:#d32f2f}
+.btn-del:hover{background:#d32f2f;color:#fff}
