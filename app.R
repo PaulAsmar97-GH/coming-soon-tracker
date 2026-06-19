@@ -156,6 +156,16 @@ confirm_operational <- function(id) {
                   review_flag='', review_at='', last_checked=?, updated_at=? WHERE station_id=?",
             params = list(as.character(Sys.time()), as.character(Sys.time()), id))
 }
+# Undo a confirmation: put the station back to Coming Soon AND re-raise the review
+# flag, so it returns to the "needs review" queue exactly as before it was confirmed.
+# Used by the "Reset to Coming Soon" button for repeatable testing / demos.
+reset_review <- function(id) {
+  con <- dbConnect(SQLite(), DB_PATH); on.exit(dbDisconnect(con))
+  dbExecute(con, "UPDATE tracking SET ps_status='Coming Soon', operational='',
+                  review_flag='candidate', review_at=?, last_checked=?, updated_at=? WHERE station_id=?",
+            params = list(as.character(Sys.time()), as.character(Sys.time()),
+                          as.character(Sys.time()), id))
+}
 
 # ---- Shared Status API integration (the "post" side) ------------------------
 # When a station is confirmed operational here, ALSO push it to the shared status
@@ -182,6 +192,24 @@ post_operational <- function(station_id, address, open_date = "") {
     TRUE
   }, error = function(e) {
     message("Status API push failed: ", conditionMessage(e)); FALSE
+  })
+}
+
+# Remove one station from the shared API (the mirror of post_operational). Called
+# by "Reset to Coming Soon" so the Scenario tool drops the station on its next
+# refresh. Safe no-op if the URL is not configured; never breaks the Tracker.
+delete_operational <- function(station_id) {
+  if (!nzchar(STATUS_API_URL)) return(invisible(FALSE))   # not configured -> skip
+  tryCatch({
+    request(paste0(STATUS_API_URL, "/confirm")) |>        # same endpoint as POST
+      req_method("DELETE") |>                             # but we are REMOVING
+      req_headers(`X-API-Token` = STATUS_API_TOKEN) |>    # prove we're allowed
+      req_body_json(list(station_id = station_id)) |>     # which station to drop
+      req_timeout(15) |>
+      req_perform()
+    TRUE
+  }, error = function(e) {
+    message("Status API delete failed: ", conditionMessage(e)); FALSE
   })
 }
 
@@ -795,15 +823,25 @@ server <- function(input, output, session) {
     m <- merged()
     m[!is.na(m$review_flag) & m$review_flag == "candidate", , drop = FALSE]
   })
+  # Stations confirmed via THIS tracker (ps_status set by confirm_operational). These
+  # get an "undo" control so a test confirmation can be rolled back cleanly. Stations
+  # operational from master_Data.csv have a different ps_status and never appear here.
+  confirmed_df <- reactive({
+    m <- merged()
+    m[!is.na(m$ps_status) & m$ps_status == "Operational (confirmed)", , drop = FALSE]
+  })
   output$kpi_review <- renderText({ nrow(review_df()) })
   output$review_ui <- renderUI({
     rdf <- review_df()
-    if (nrow(rdf) == 0)
-      return(div(class = "review-empty",
+    cdf <- confirmed_df()
+    # --- Part A: stations awaiting review (the candidate queue) ---
+    review_part <- if (nrow(rdf) == 0)
+      div(class = "review-empty",
         svg_to_tag("check", INDOT$green, 26),
         tags$div(tags$b("No stations awaiting review."),
                  tags$div(class = "muted", "Run “Check all stations now” to scan PlugShare. ",
-                          "Any station that stops showing “Coming Soon” appears here for you to verify."))))
+                          "Any station that stops showing “Coming Soon” appears here for you to verify.")))
+    else
     tagList(lapply(seq_len(nrow(rdf)), function(i) {
       r <- rdf[i, ]
       div(class = "review-card",
@@ -839,6 +877,31 @@ server <- function(input, output, session) {
           actionButton(paste0("dismiss_", r$station_id), "Still coming soon",
                        class = "btn btn-sm btn-outline-secondary")))
     }))
+    # --- Part B: confirmed this session — one-click undo (test/demo reset) ---
+    undo_part <- if (nrow(cdf) > 0)
+      tagList(
+        tags$hr(style = "margin:18px 0"),
+        tags$div(class = "rc-headtext", style = "margin-bottom:10px",
+          tags$div(class = "rc-name", "Confirmed operational"),
+          tags$div(class = "muted",
+            "Reset a station to send it back to “needs review” and remove it from the ",
+            "Scenario tool (it also clears the station from the status API). ",
+            "Use this to undo a test confirmation before a demo.")),
+        lapply(seq_len(nrow(cdf)), function(i) {
+          r <- cdf[i, ]
+          div(class = "review-card",
+            div(class = "rc-head",
+              span(class = "rc-badge", style = "background:#e8f5e9;color:#1b5e20", "OPERATIONAL"),
+              div(class = "rc-headtext",
+                  tags$div(class = "rc-name", r$station_name),
+                  tags$div(class = "rc-addr", r$address))),
+            div(class = "rc-actions",
+              actionButton(paste0("reset_", r$station_id),
+                           HTML("&#8634; Reset to Coming Soon"),
+                           class = "btn btn-sm btn-outline-warning")))
+        }))
+    else NULL
+    tagList(review_part, undo_part)
   })
   # Confirm/dismiss handlers — registered ONCE per station id (the set is fixed at 35),
   # so they never stack on re-renders. Each fires whenever its button is clicked.
@@ -857,6 +920,17 @@ server <- function(input, output, session) {
     }, ignoreInit = TRUE)
     observeEvent(input[[paste0("dismiss_", id)]], {
       clear_review(id); rv$track <- read_tracking()
+    }, ignoreInit = TRUE)
+    # Reset a confirmed station: undo locally AND remove it from the shared API.
+    observeEvent(input[[paste0("reset_", id)]], {
+      row <- merged()[merged()$station_id == id, ][1, ]
+      nm  <- row$station_name
+      reset_review(id); rv$track <- read_tracking()  # local: back to "needs review"
+      delete_operational(id)                         # API: drop it (Scenario clears on refresh)
+      showNotification(HTML(paste0("<b>", htmlEscape(nm), "</b> reset to Coming Soon.<br>",
+        "<span style='font-size:11px'>Returned to the review queue &amp; removed from the status API — ",
+        "the Scenario tool drops it on its next refresh.</span>")),
+        type = "warning", duration = 8)
     }, ignoreInit = TRUE)
   })
 
