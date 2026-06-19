@@ -407,19 +407,27 @@ main_ui <- page_navbar(
         withSpinner(DTOutput("tbl"), color = INDOT$navy, type = 8)))),
 
   nav_panel(tagList(bs_icon("exclamation-triangle-fill"), " Review"),
-    card(full_screen = TRUE,
-      card_header(tags$span("Stations flagged by the live check — verify on PlugShare, then confirm"),
-        tags$span(class = "ms-auto",
-          actionButton("check_all2", "Run live check", icon = icon("satellite-dish"),
-                       class = "btn btn-sm btn-gold"))),
-      card_body(
-        div(class = "review-intro",
-          svg_to_tag("note", INDOT$navy, 16),
-          tags$span("A station appears here when PlugShare stops listing it as “Coming Soon”. ",
-            "Nothing is promoted automatically — open the listing, confirm it is genuinely live, ",
-            "then click ", tags$b("Confirm operational"), ". Confirmed flips should then be promoted ",
-            "to ", tags$code("master_Data.csv"), " in the main dashboard.")),
-        uiOutput("review_ui")))),
+    layout_columns(col_widths = c(7, 5),
+      card(full_screen = TRUE,
+        card_header(
+          tags$span(tags$b("Review queue"), " — verify, then confirm"),
+          tags$span(class = "ms-auto",
+            actionButton("check_all2", "Run live check", icon = icon("satellite-dish"),
+                         class = "btn btn-sm btn-gold"))),
+        card_body(
+          div(class = "review-intro",
+            svg_to_tag("note", INDOT$navy, 16),
+            tags$span("A station lands here when PlugShare stops listing it as “Coming Soon”. ",
+              "Nothing is promoted automatically — verify it is genuinely live, then click ",
+              tags$b("Confirm operational"), ". Confirmed stations flow to the ",
+              tags$b("Scenario Analysis"), " tool, and should be promoted to ",
+              tags$code("master_Data.csv"), ".")),
+          uiOutput("review_ui"))),
+      card(full_screen = TRUE,
+        card_header(tagList(bs_icon("geo-alt-fill"), " Where the flagged stations are")),
+        card_body(class = "p-0",
+          withSpinner(leafletOutput("review_map", height = "calc(100vh - 250px)"),
+                      color = INDOT$navy, type = 8))))),
 
   nav_panel(tagList(bs_icon("ev-front-fill"), " PlugShare"),
     layout_columns(col_widths = c(4, 8),
@@ -510,6 +518,7 @@ server <- function(input, output, session) {
   # body class `app-authed` (CSS does the showing/hiding). Login adds it; logout removes it.
   authed <- reactiveVal(FALSE)
   login_err <- reactiveVal(NULL)
+  auto_checked <- reactiveVal(FALSE)   # ensures the auto live-check runs once per session
   output$login_err_ui <- renderUI({
     if (is.null(login_err())) NULL else div(class = "login-error", login_err())
   })
@@ -519,6 +528,23 @@ server <- function(input, output, session) {
     if (ok) {
       authed(TRUE); login_err(NULL)
       session$sendCustomMessage("authToggle", list(authed = TRUE))
+      # Run the live PlugShare check automatically on first sign-in this session, so
+      # "Needs Review" is populated immediately — no need to click "Check all stations".
+      if (!isTRUE(auto_checked())) {
+        auto_checked(TRUE)
+        ids <- merged() %>% filter(location_id != "")
+        if (nrow(ids) > 0) {
+          res <- run_checks(ids)
+          if (length(res$flagged) > 0)
+            showNotification(HTML(paste0("<b>", length(res$flagged),
+              " station(s) flagged for review.</b><br><span style='font-size:11px'>",
+              "Open the <b>Review</b> tab to verify and confirm.</span>")),
+              type = "warning", duration = 10)
+          else
+            showNotification("Live check complete — no stations currently need review.",
+              type = "message", duration = 6)
+        }
+      }
     } else {
       login_err("Incorrect username or password.")
     }
@@ -603,6 +629,41 @@ server <- function(input, output, session) {
           labels = c("Operational","Coming Soon","Under Repair","Not on PlugShare"),
           title = "Status", opacity = .9, className = "info legend status-legend")
     }
+  })
+
+  # ---- Review tab map: amber pins for the stations flagged for review ----
+  # Draw the flagged-station pins INSIDE renderLeaflet (not a separate observe), so they
+  # appear when the Review tab becomes visible. A click opens a rich popup with verify info.
+  output$review_map <- renderLeaflet({
+    rdf <- review_df()
+    rdf <- rdf[!is.na(rdf$lat) & !is.na(rdf$lon), , drop = FALSE]
+    map <- leaflet() %>%
+      addProviderTiles(providers$Esri.WorldStreetMap) %>%
+      add_indiana(fill = TRUE)
+    if (nrow(rdf) == 0)
+      return(map %>% fitBounds(IN_BBOX$xmin, IN_BBOX$ymin, IN_BBOX$xmax, IN_BBOX$ymax))
+    popups <- vapply(seq_len(nrow(rdf)), function(i) {
+      r <- rdf[i, ]
+      link <- if (!is.na(r$plugshare_url) && r$plugshare_url != "")
+        sprintf("<br><a href='%s' target='_blank' rel='noopener'>Verify on PlugShare &#8599;</a>", r$plugshare_url) else ""
+      paste0(
+        "<div style='min-width:190px'>",
+        "<div style='font-weight:800;color:#0B2D5B;font-size:13px'>", htmlEscape(r$station_name), "</div>",
+        "<div style='color:#5b6472;font-size:12px;margin:2px 0 6px'>", htmlEscape(r$address), "</div>",
+        "<div style='font-size:12px'>Network: <b>", ifelse(is.na(r$network)||r$network=="","—",htmlEscape(r$network)), "</b></div>",
+        "<div style='font-size:12px'>PlugShare ID: <b>", ifelse(r$location_id=="","—",r$location_id), "</b></div>",
+        if (!is.na(r$review_at) && r$review_at != "")
+          paste0("<div style='font-size:12px'>Flagged: ", substr(r$review_at,1,16), "</div>") else "",
+        "<div style='margin-top:6px;color:#9a6b00;font-weight:700;font-size:12px'>Needs review</div>",
+        link, "</div>")
+    }, character(1))
+    map <- map %>% addCircleMarkers(lng = rdf$lon, lat = rdf$lat, radius = 10,
+      color = "#7a5600", weight = 1.5, fillColor = INDOT$amber, fillOpacity = .92,
+      label = lapply(rdf$station_name, HTML), popup = popups)
+    if (nrow(rdf) == 1)
+      map %>% setView(rdf$lon[1], rdf$lat[1], zoom = 9)
+    else
+      map %>% fitBounds(min(rdf$lon) - .3, min(rdf$lat) - .3, max(rdf$lon) + .3, max(rdf$lat) + .3)
   })
 
   # ---- Tracker ----
@@ -747,24 +808,33 @@ server <- function(input, output, session) {
       r <- rdf[i, ]
       div(class = "review-card",
         div(class = "rc-head",
-          span(class = "rc-dot", style = sprintf("background:%s", INDOT$amber)),
-          div(tags$div(class = "rc-name", r$station_name),
+          span(class = "rc-badge", "NEEDS REVIEW"),
+          div(class = "rc-headtext",
+              tags$div(class = "rc-name", r$station_name),
               tags$div(class = "rc-addr", r$address))),
         div(class = "rc-body",
           tags$div(class = "rc-meta",
-            sprintf("Network: %s", ifelse(is.na(r$network) || r$network=="", "—", r$network)),
-            tags$span(class="rc-sep","•"),
-            sprintf("PlugShare ID: %s", ifelse(r$location_id=="", "—", r$location_id)),
+            tags$span(class = "rc-chip", sprintf("Network: %s", ifelse(is.na(r$network) || r$network=="", "—", r$network))),
+            tags$span(class = "rc-chip", sprintf("State: %s", ifelse(is.na(r$state) || r$state=="", "—", r$state))),
+            tags$span(class = "rc-chip", sprintf("PlugShare ID: %s", ifelse(r$location_id=="", "—", r$location_id))),
+            if (!is.na(r$open_date) && r$open_date != "")
+              tags$span(class = "rc-chip", sprintf("Open date: %s", r$open_date)),
             if (!is.na(r$review_at) && r$review_at != "")
-              tagList(tags$span(class="rc-sep","•"), sprintf("Flagged: %s", substr(r$review_at,1,16)))),
-          tags$div(class = "rc-hint",
-            "PlugShare no longer lists this as “Coming Soon”. Open the listing, confirm it is ",
-            "actually live (chargers present / recent check-ins), then confirm.")),
+              tags$span(class = "rc-chip", sprintf("Flagged: %s", substr(r$review_at,1,16)))),
+          tags$div(class = "rc-steps",
+            tags$div(class = "rc-step",
+              tags$span(class = "rc-stepnum", "1"),
+              tags$div(tags$b("Verify on PlugShare."),
+                " Open the listing and confirm it is genuinely live — chargers present and recent check-ins.")),
+            tags$div(class = "rc-step",
+              tags$span(class = "rc-stepnum", "2"),
+              tags$div(tags$b("Confirm."),
+                " This marks it Operational and pushes it to the Scenario Analysis tool’s Post-March 2026 layer.")))),
         div(class = "rc-actions",
           if (r$plugshare_url != "")
             tags$a(class = "btn btn-sm btn-outline-primary", href = r$plugshare_url,
-                   target = "_blank", rel = "noopener", HTML("Investigate on PlugShare &#8599;")),
-          actionButton(paste0("confirm_", r$station_id), "Confirm operational",
+                   target = "_blank", rel = "noopener", HTML("&#9312; Verify on PlugShare &#8599;")),
+          actionButton(paste0("confirm_", r$station_id), HTML("&#9313; Confirm operational"),
                        class = "btn btn-sm btn-success"),
           actionButton(paste0("dismiss_", r$station_id), "Still coming soon",
                        class = "btn btn-sm btn-outline-secondary")))

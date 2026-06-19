@@ -30,6 +30,17 @@
   padding:7px 10px;margin-top:8px;line-height:1.45}
 .review-card .rc-actions{display:flex;gap:8px;flex-wrap:wrap}
 .review-card .rc-actions .btn{font-weight:600}
+/* ---- enterprise review-card additions ---- */
+.review-card .rc-badge{flex:none;font-size:10px;font-weight:800;letter-spacing:.6px;color:#8a5a00;
+  background:#fff1d6;border:1px solid #f3d79a;border-radius:999px;padding:3px 9px;margin-top:2px}
+.review-card .rc-headtext{min-width:0}
+.review-card .rc-chip{font-size:11.5px;font-weight:600;color:#465061;background:#f2f5f9;
+  border:1px solid var(--border);border-radius:999px;padding:3px 10px}
+.review-card .rc-steps{margin-top:10px;display:flex;flex-direction:column;gap:8px}
+.review-card .rc-step{display:flex;gap:10px;align-items:flex-start;font-size:12.5px;color:#3a4453;line-height:1.4}
+.review-card .rc-step b{color:var(--navy-dark)}
+.review-card .rc-stepnum{flex:none;width:20px;height:20px;border-radius:50%;background:var(--navy);
+  color:#fff;font-weight:800;font-size:11px;display:flex;align-items:center;justify-content:center;margin-top:1px}
 body{background:var(--bg)}
 
 /* Navbar */
