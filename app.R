@@ -167,6 +167,27 @@ sync_custom_from_api <- function() {
   }
   invisible(TRUE)
 }
+# Re-hydrate OPERATIONAL confirmations from the durable API (GET /status) on startup.
+# Without this, a Connect Cloud restart wipes the Tracker's local confirmation state
+# while the API (and the Scenario tool) still show the station operational — a split
+# brain where the Reset button isn't even available to fix it. Re-hydrating keeps the
+# Tracker's view in sync with the durable source of truth. Runs after init_db().
+sync_operational_from_api <- function() {
+  if (!nzchar(STATUS_API_URL)) return(invisible(FALSE))
+  ops <- tryCatch({
+    resp <- request(paste0(STATUS_API_URL, "/status")) |> req_timeout(15) |> req_perform()
+    resp_body_json(resp, simplifyVector = FALSE)$stations
+  }, error = function(e) { message("Operational re-hydrate failed: ", conditionMessage(e)); NULL })
+  if (is.null(ops) || length(ops) == 0) return(invisible(FALSE))
+  con <- dbConnect(SQLite(), DB_PATH); on.exit(dbDisconnect(con))
+  for (s in ops) {
+    key <- s$station_id %||% ""
+    if (!nzchar(key)) next
+    dbExecute(con, "UPDATE tracking SET ps_status='Operational (confirmed)', operational='Yes',
+                    review_flag='', review_at='' WHERE station_id = ?", params = list(key))
+  }
+  invisible(TRUE)
+}
 
 # ---- base data from master + verifications ----------------------------------
 build_base <- function() {
@@ -252,6 +273,7 @@ init_db <- function(base) {
   }
 }
 init_db(BASE)
+sync_operational_from_api()   # re-hydrate confirmations so the Tracker matches the API
 read_tracking <- function() {
   con <- dbConnect(SQLite(), DB_PATH); on.exit(dbDisconnect(con)); dbReadTable(con, "tracking")
 }
@@ -1124,7 +1146,9 @@ server <- function(input, output, session) {
         type = "message", duration = 8)
     }, ignoreInit = TRUE)
     observeEvent(input[[paste0("dismiss_", id)]], {
-      clear_review(id); rv$track <- read_tracking()
+      # "Still coming soon" = NOT operational, so also clear it from the API (safe
+      # no-op if it was never there) — keeps the Scenario tool in sync either way.
+      clear_review(id); delete_operational(id); rv$track <- read_tracking()
     }, ignoreInit = TRUE)
     # Reset a confirmed station: undo locally AND remove it from the shared API.
     observeEvent(input[[paste0("reset_", id)]], {
