@@ -232,3 +232,7 @@ body.app-authed #login-overlay{ display:none !important; }
 .btn-edit:hover{background:var(--navy);color:#fff}
 .btn-del{background:#fff;border:1px solid #d32f2f;color:#d32f2f}
 .btn-del:hover{background:#d32f2f;color:#fff}
+.ns-tmeta{margin-top:4px;display:flex;gap:5px;flex-wrap:wrap}
+.ns-typechip{font-size:10.5px;font-weight:700;color:var(--navy);background:#eef2f8;
+  border:1px solid var(--border);border-radius:999px;padding:1px 8px}
+.ns-confchip{font-size:10.5px;font-weight:800;border-radius:999px;padding:1px 8px}

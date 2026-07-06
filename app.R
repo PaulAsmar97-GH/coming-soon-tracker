@@ -54,12 +54,17 @@ slugify <- function(x) tolower(gsub("(^-|-$)", "", gsub("[^A-Za-z0-9]+", "-", tr
 # point a custom station behaves exactly like a master_Data.csv Coming Soon site: shown
 # on the map, scanned by the live check, and flagged for review when it goes operational.
 CUSTOM_COLS <- c("station_id","station_name","address","state","lat","lon",
-                 "location_id","network","plugs","chargers","open_date","notes","added_at")
+                 "location_id","network","plugs","chargers","open_date","notes","added_at",
+                 "data_source","confidence_level")
 ensure_custom_table <- function(con) {
   if (!dbExistsTable(con, "custom_stations")) {
     empty <- as.data.frame(setNames(rep(list(character(0)), length(CUSTOM_COLS)), CUSTOM_COLS),
                            stringsAsFactors = FALSE)
     dbWriteTable(con, "custom_stations", empty)
+  } else {                                   # migrate older local tables to new columns
+    flds <- dbListFields(con, "custom_stations")
+    for (cc in setdiff(CUSTOM_COLS, flds))
+      dbExecute(con, sprintf("ALTER TABLE custom_stations ADD COLUMN %s TEXT DEFAULT ''", cc))
   }
 }
 read_custom_stations <- function() {
@@ -85,9 +90,11 @@ delete_custom_station <- function(id) {
 update_custom_station <- function(id, f) {
   con <- dbConnect(SQLite(), DB_PATH); on.exit(dbDisconnect(con))
   dbExecute(con, "UPDATE custom_stations SET station_name=?, state=?, lat=?, lon=?,
-                  location_id=?, network=?, plugs=?, chargers=?, open_date=?, notes=? WHERE station_id=?",
+                  location_id=?, network=?, plugs=?, chargers=?, open_date=?, notes=?,
+                  data_source=?, confidence_level=? WHERE station_id=?",
             params = list(f$station_name, f$state, f$lat, f$lon, f$location_id, f$network,
-                          f$plugs, f$chargers, f$open_date, f$notes, id))
+                          f$plugs, f$chargers, f$open_date, f$notes,
+                          f$data_source %||% "", f$confidence_level %||% "", id))
   # keep the tracking overlay's mutable fields in sync with the edit
   dbExecute(con, "UPDATE tracking SET network=?, plugs=?, chargers=?, notes=?, updated_at=? WHERE station_id=?",
             params = list(f$network, f$plugs, f$chargers, f$notes, as.character(Sys.time()), id))
@@ -115,7 +122,8 @@ custom_to_base <- function(cu) {
     plugshare_url = ifelse(nzchar(loc), paste0("https://www.plugshare.com/location/", loc), ""),
     ps_status = "Coming Soon", operational = "", master_operational = FALSE,
     network = nz(cu$network), plugs = nz(cu$plugs), chargers = nz(cu$chargers),
-    notes = nz(cu$notes), open_date = nz(cu$open_date), verified = "", is_custom = TRUE,
+    notes = nz(cu$notes), open_date = nz(cu$open_date), verified = "",
+    data_source = nz(cu$data_source), confidence_level = nz(cu$confidence_level), is_custom = TRUE,
     stringsAsFactors = FALSE)
 }
 
@@ -230,7 +238,9 @@ build_base <- function() {
       network = ifelse(is.na(cs$network[i]) || cs$network[i] == "", gv(vi, "network"), cs$network[i]),
       plugs = gv(vi, "plugs"), chargers = gv(vi, "chargers"), notes = gv(vi, "notes"),
       open_date = if ("open_date" %in% names(cs)) as.character(cs$open_date[i]) else "",
-      verified = if (!is.na(vi)) "Yes" else "", is_custom = FALSE, stringsAsFactors = FALSE)
+      verified = if (!is.na(vi)) "Yes" else "",
+      data_source = cs$data_source[i], confidence_level = "", is_custom = FALSE,
+      stringsAsFactors = FALSE)
   }))
   # Fold in any user-added (custom) stations so they are first-class members.
   cu <- custom_to_base(read_custom_stations())
@@ -414,6 +424,18 @@ status_color <- function(cls) c(op = INDOT$green, cs = INDOT$teal, nf = INDOT$gr
                                 ur = INDOT$red, rv = INDOT$amber, nc = INDOT$newcs)[cls]
 status_label <- function(op, ps) ifelse(op == "Yes", "Operational",
   ifelse(ps == "", "Coming Soon", ps))
+
+# ---- Station-type & confidence labels/colors (shared with the Scenario tool) --
+TYPE_LABELS <- c("Coming_Soon" = "Coming Soon", "NEVI Awarded Sites" = "NEVI Awarded",
+                 "NEVI_Creditable_Stations" = "NEVI Creditable",
+                 "Tesla_Supercharger" = "Tesla", "Indiana R2 NEVI Proposals" = "R2 Proposal")
+type_label <- function(ds) {
+  ds <- as.character(ds); lbl <- unname(TYPE_LABELS[ds])
+  ifelse(is.na(lbl), ifelse(nzchar(ds), ds, "Coming Soon"), lbl)
+}
+# Confidence colors MATCH the Scenario tool: High=green, Medium=amber, Low=gray.
+CONF_COLORS <- c("High" = "#28a745", "Medium" = "#ffc107", "Low" = "#6c757d")
+conf_color <- function(cl) { v <- unname(CONF_COLORS[as.character(cl)]); ifelse(is.na(v), "#6c757d", v) }
 
 # ---- Indiana boundary ------------------------------------------------------
 # Prefer the official INDOT shapefile (Indiana_State_Boundary_2020, UTM 16N) via {sf},
@@ -649,6 +671,15 @@ main_ui <- page_navbar(
                          value = NA, min = -90, max = 90, step = 0.000001),
             numericInput("ns_lon", HTML('Longitude <span class="req">*</span>'),
                          value = NA, min = -180, max = 180, step = 0.000001)),
+          layout_columns(col_widths = c(6, 6),
+            selectInput("ns_type", HTML('Station type <span class="req">*</span>'),
+                        choices = c("Coming Soon" = "Coming_Soon",
+                                    "NEVI Awarded Site" = "NEVI Awarded Sites",
+                                    "NEVI Creditable" = "NEVI_Creditable_Stations",
+                                    "Tesla Supercharger" = "Tesla_Supercharger",
+                                    "R2 Proposal" = "Indiana R2 NEVI Proposals")),
+            selectInput("ns_conf", "Confidence level (Coming Soon only)",
+                        choices = c("High","Medium","Low"), selected = "Medium")),
           tags$div(class = "form-section-label", "PlugShare & charging"),
           layout_columns(col_widths = c(6, 6),
             textInput("ns_psid", "PlugShare location ID", placeholder = "e.g. 1090403"),
@@ -805,7 +836,8 @@ server <- function(input, output, session) {
 
   merged <- reactive({
     m <- stations_rv()[, c("station_id","station_name","address","state","lat","lon",
-                  "location_id","plugshare_url","master_operational","open_date","is_custom")]
+                  "location_id","plugshare_url","master_operational","open_date","is_custom",
+                  "confidence_level","data_source")]
     m <- dplyr::left_join(m, rv$track, by = "station_id")
     if (!"review_flag" %in% names(m)) m$review_flag <- ""
     m$review_flag[is.na(m$review_flag)] <- ""
@@ -828,6 +860,14 @@ server <- function(input, output, session) {
     m$cls[nc_flag] <- "nc"
     m$disp[nc_flag] <- "New Coming Soon"
     m$color <- vapply(m$cls, status_color, character(1))
+    # Added ("custom") stations get a distinct VIOLET RING so they read as user-added,
+    # and Coming-Soon customs are FILLED by confidence (match the Scenario palette:
+    # High=green, Medium=amber, Low=gray). Master stations keep the neutral dark ring.
+    m$border  <- ifelse(isTRUE_vec(m$is_custom), INDOT$newcs, "#333333")
+    m$mweight <- ifelse(isTRUE_vec(m$is_custom), 2.5, 1)
+    conf_flag <- isTRUE_vec(m$is_custom) & m$cls == "nc" &
+                 !is.na(m$confidence_level) & m$confidence_level != ""
+    if (any(conf_flag)) m$color[conf_flag] <- conf_color(m$confidence_level[conf_flag])
     m
   })
 
@@ -873,14 +913,22 @@ server <- function(input, output, session) {
     m <- filtered(); m <- m[!is.na(m$lat) & !is.na(m$lon), ]
     proxy <- leafletProxy("map") %>% clearMarkers() %>% clearControls()
     if (nrow(m) > 0) {
-      proxy %>% addCircleMarkers(lng = m$lon, lat = m$lat, radius = 8, color = "#333", weight = 1,
-        fillColor = m$color, fillOpacity = .9,
+      proxy %>% addCircleMarkers(lng = m$lon, lat = m$lat, radius = 8, color = m$border,
+        weight = m$mweight, fillColor = m$color, fillOpacity = .9,
         popup = vapply(seq_len(nrow(m)), function(i) make_popup(m[i, ]), character(1)),
         label = lapply(m$station_name, HTML)) %>%
         addLegend("topright",
-          colors = c(INDOT$green, INDOT$teal, INDOT$newcs, INDOT$amber, INDOT$red, INDOT$gray),
-          labels = c("Operational","Coming Soon","New Coming-Soon","Needs Review","Under Repair","Not on PlugShare"),
+          colors = c(INDOT$green, INDOT$teal, INDOT$amber, INDOT$red, INDOT$gray),
+          labels = c("Operational","Coming Soon","Needs Review","Under Repair","Not on PlugShare"),
           title = "Status", opacity = .9, className = "info legend status-legend")
+      # Added-station confidence key (violet ring = user-added; fill = confidence)
+      if (any(isTRUE_vec(m$is_custom) & m$cls == "nc")) {
+        proxy %>% addLegend("bottomright",
+          colors = c(CONF_COLORS[["High"]], CONF_COLORS[["Medium"]], CONF_COLORS[["Low"]]),
+          labels = c("High", "Medium", "Low"),
+          title = "Added station — confidence", opacity = .9,
+          className = "info legend conf-legend")
+      }
     }
   })
 
@@ -1181,6 +1229,8 @@ server <- function(input, output, session) {
     updateTextInput(session, "ns_chargers", value = "")
     updateTextInput(session, "ns_open", value = "")
     updateTextAreaInput(session, "ns_notes", value = "")
+    updateSelectInput(session, "ns_type", selected = "Coming_Soon")
+    updateSelectInput(session, "ns_conf", selected = "Medium")
   }
   observeEvent(input$ns_clear, { ns_reset_form(); ns_msg(NULL) })
   observeEvent(input$ns_save, {
@@ -1203,11 +1253,14 @@ server <- function(input, output, session) {
       ns_msg(list(type = "err",
         text = "A station with this address already exists in the tracker.")); return()
     }
+    dsrc <- g(input$ns_type); if (!nzchar(dsrc)) dsrc <- "Coming_Soon"
+    conf <- if (identical(dsrc, "Coming_Soon")) g(input$ns_conf) else ""
     rec <- data.frame(station_id = id, station_name = name, address = addr, state = st,
       lat = as.character(lat), lon = as.character(lon), location_id = g(input$ns_psid),
       network = g(input$ns_network), plugs = g(input$ns_plugs), chargers = g(input$ns_chargers),
       open_date = g(input$ns_open), notes = g(input$ns_notes),
-      added_at = as.character(Sys.time()), stringsAsFactors = FALSE)
+      added_at = as.character(Sys.time()), data_source = dsrc, confidence_level = conf,
+      stringsAsFactors = FALSE)
     ok <- tryCatch({ add_custom_station(rec); seed_tracking(rec); TRUE },
                    error = function(e) { ns_msg(list(type = "err",
                      text = paste("Save failed:", htmlEscape(conditionMessage(e))))); FALSE })
@@ -1235,7 +1288,15 @@ server <- function(input, output, session) {
       tags$tr(
         tags$td(
           tags$div(class = "ns-tname", r$station_name),   # tags$ auto-escapes; no htmlEscape
-          tags$div(class = "ns-taddr", r$address)),
+          tags$div(class = "ns-taddr", r$address),
+          tags$div(class = "ns-tmeta",
+            tags$span(class = "ns-typechip", type_label(r$data_source)),
+            if (identical(as.character(r$data_source), "Coming_Soon") &&
+                nzchar(as.character(r$confidence_level %||% "")))
+              tags$span(class = "ns-confchip",
+                        style = paste0("background:", conf_color(r$confidence_level), ";color:",
+                                       ifelse(r$confidence_level == "Medium", "#3a3000", "#fff")),
+                        r$confidence_level))),
         tags$td(class = "ns-tc", r$state),
         tags$td(class = "ns-tc", substr(as.character(r$added_at), 1, 10)),
         tags$td(class = "ns-tactions",
@@ -1288,6 +1349,17 @@ server <- function(input, output, session) {
             textInput(paste0("e_lat_", id), HTML('Latitude <span class="req">*</span>'), value = r$lat),
             textInput(paste0("e_lon_", id), HTML('Longitude <span class="req">*</span>'), value = r$lon)),
           layout_columns(col_widths = c(6, 6),
+            selectInput(paste0("e_type_", id), "Station type",
+                        choices = c("Coming Soon" = "Coming_Soon",
+                                    "NEVI Awarded Site" = "NEVI Awarded Sites",
+                                    "NEVI Creditable" = "NEVI_Creditable_Stations",
+                                    "Tesla Supercharger" = "Tesla_Supercharger",
+                                    "R2 Proposal" = "Indiana R2 NEVI Proposals"),
+                        selected = if (nzchar(r$data_source %||% "")) r$data_source else "Coming_Soon"),
+            selectInput(paste0("e_conf_", id), "Confidence (Coming Soon only)",
+                        choices = c("High","Medium","Low"),
+                        selected = if (nzchar(r$confidence_level %||% "")) r$confidence_level else "Medium")),
+          layout_columns(col_widths = c(6, 6),
             textInput(paste0("e_psid_", id), "PlugShare location ID", value = r$location_id),
             textInput(paste0("e_net_", id), "Network", value = r$network)),
           layout_columns(col_widths = c(4, 4, 4),
@@ -1308,9 +1380,12 @@ server <- function(input, output, session) {
       if (!nzchar(nm) || is.na(lat) || is.na(lon)) {
         showNotification("Name, latitude and longitude are required.", type = "error", duration = 5); return()
       }
+      dsrc <- gg("e_type_"); if (!nzchar(dsrc)) dsrc <- "Coming_Soon"
       f <- list(station_name = nm, state = st, lat = as.character(lat), lon = as.character(lon),
                 location_id = gg("e_psid_"), network = gg("e_net_"), plugs = gg("e_plugs_"),
-                chargers = gg("e_chg_"), open_date = gg("e_open_"), notes = gg("e_notes_"))
+                chargers = gg("e_chg_"), open_date = gg("e_open_"), notes = gg("e_notes_"),
+                data_source = dsrc,
+                confidence_level = if (identical(dsrc, "Coming_Soon")) gg("e_conf_") else "")
       update_custom_station(id, f)
       cur <- read_custom_stations(); cr <- cur[cur$station_id == id, ]
       if (nrow(cr)) api_save_station(cr[1, , drop = FALSE])   # push the edit to the durable API
