@@ -678,8 +678,9 @@ main_ui <- page_navbar(
                                     "NEVI Creditable" = "NEVI_Creditable_Stations",
                                     "Tesla Supercharger" = "Tesla_Supercharger",
                                     "R2 Proposal" = "Indiana R2 NEVI Proposals")),
-            selectInput("ns_conf", "Confidence level (Coming Soon only)",
-                        choices = c("High","Medium","Low"), selected = "Medium")),
+            conditionalPanel("input.ns_type == 'Coming_Soon'",   # confidence only for Coming Soon
+              selectInput("ns_conf", "Confidence level",
+                          choices = c("High","Medium","Low"), selected = "Medium"))),
           tags$div(class = "form-section-label", "PlugShare & charging"),
           layout_columns(col_widths = c(6, 6),
             textInput("ns_psid", "PlugShare location ID", placeholder = "e.g. 1090403"),
@@ -923,7 +924,7 @@ server <- function(input, output, session) {
           title = "Status", opacity = .9, className = "info legend status-legend")
       # Added-station confidence key (violet ring = user-added; fill = confidence)
       if (any(isTRUE_vec(m$is_custom) & m$cls == "nc")) {
-        proxy %>% addLegend("bottomright",
+        proxy %>% addLegend("topright",   # stacks directly under the Status legend
           colors = c(CONF_COLORS[["High"]], CONF_COLORS[["Medium"]], CONF_COLORS[["Low"]]),
           labels = c("High", "Medium", "Low"),
           title = "Added station — confidence", opacity = .9,
@@ -1356,9 +1357,10 @@ server <- function(input, output, session) {
                                     "Tesla Supercharger" = "Tesla_Supercharger",
                                     "R2 Proposal" = "Indiana R2 NEVI Proposals"),
                         selected = if (nzchar(r$data_source %||% "")) r$data_source else "Coming_Soon"),
-            selectInput(paste0("e_conf_", id), "Confidence (Coming Soon only)",
-                        choices = c("High","Medium","Low"),
-                        selected = if (nzchar(r$confidence_level %||% "")) r$confidence_level else "Medium")),
+            conditionalPanel(paste0("input['e_type_", id, "'] == 'Coming_Soon'"),
+              selectInput(paste0("e_conf_", id), "Confidence",
+                          choices = c("High","Medium","Low"),
+                          selected = if (nzchar(r$confidence_level %||% "")) r$confidence_level else "Medium"))),
           layout_columns(col_widths = c(6, 6),
             textInput(paste0("e_psid_", id), "PlugShare location ID", value = r$location_id),
             textInput(paste0("e_net_", id), "Network", value = r$network)),
@@ -1398,6 +1400,8 @@ server <- function(input, output, session) {
         su$plugshare_url[i] <- if (nzchar(f$location_id))
           paste0("https://www.plugshare.com/location/", f$location_id) else ""
         su$network[i] <- f$network; su$open_date[i] <- f$open_date
+        su$data_source[i] <- f$data_source            # so type change re-colors live
+        su$confidence_level[i] <- f$confidence_level  # so confidence re-colors live
         stations_rv(su)
       }
       rv$track <- read_tracking(); removeModal()
