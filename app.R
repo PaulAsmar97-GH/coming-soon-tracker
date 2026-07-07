@@ -113,6 +113,13 @@ seed_tracking <- function(rec) {
 # Map a custom_stations data.frame onto the BASE column layout used everywhere else.
 custom_to_base <- function(cu) {
   if (is.null(cu) || nrow(cu) == 0) return(NULL)
+  # Only Coming Soon customs belong on the Tracker's map/review/live-check flow. Other
+  # types (NEVI Awarded, etc.) are data-entry passthrough to the Scenario tool — they
+  # stay in the registry (managed via the Recently Added table) but skip this universe.
+  ds0 <- ifelse(is.na(cu$data_source) | cu$data_source == "", "Coming_Soon",
+                as.character(cu$data_source))
+  cu  <- cu[ds0 == "Coming_Soon", , drop = FALSE]
+  if (nrow(cu) == 0) return(NULL)
   nz  <- function(x) ifelse(is.na(x), "", as.character(x))
   loc <- trimws(nz(cu$location_id))
   data.frame(
@@ -1276,15 +1283,21 @@ server <- function(input, output, session) {
                      text = paste("Save failed:", htmlEscape(conditionMessage(e))))); FALSE })
     if (!ok) return()
     api_save_station(rec)   # durable copy on the Render disk (survives restarts)
-    # Fold it into the live station universe NOW (no restart): map, tracker, live check.
+    # Coming Soon customs join the live map/review universe; other types are passthrough.
     brow <- custom_to_base(rec)
-    stations_rv(rbind(stations_rv(), brow[, names(stations_rv())]))
-    wire_station(id)
+    if (!is.null(brow)) {
+      stations_rv(rbind(stations_rv(), brow[, names(stations_rv())]))
+      wire_station(id)
+    }
     rv$track <- read_tracking()
     ns_reset_form()
+    msg_tail <- if (identical(dsrc, "Coming_Soon"))
+      "added to the map. It will be flagged for review automatically when PlugShare shows it operational."
+    else
+      paste0("sent straight to the Scenario tool's <b>", type_label(dsrc),
+             "</b> layer — no approval needed.")
     ns_msg(list(type = "ok", text = paste0("<b>", htmlEscape(name),
-      "</b> saved to the tracker database and added to the map. It will be flagged for ",
-      "review automatically when PlugShare shows it operational.")))
+      "</b> saved to the tracker database — ", msg_tail)))
     showNotification(HTML(paste0("<b>", htmlEscape(name), "</b> added to the tracker.")),
                      type = "message", duration = 5)
   })
@@ -1451,6 +1464,13 @@ server <- function(input, output, session) {
         colors = c(INDOT$green, INDOT$teal, INDOT$amber, INDOT$red, INDOT$brown),
         labels = c("Operational","Coming Soon","Needs Review","Under Repair","Not on PlugShare"),
         title = "Status", opacity = .9, className = "info legend status-legend") %>%
+      {if (any(all$cls == "nc", na.rm = TRUE))
+         addLegend(., "topright",
+           colors = c(CONF_COLORS[["High"]], CONF_COLORS[["Medium"]], CONF_COLORS[["Low"]]),
+           labels = c("High", "Medium", "Low"),
+           title = "Added station - confidence", opacity = .9,
+           className = "info legend conf-legend")
+       else .} %>%
       fitBounds(IN_BBOX$xmin, IN_BBOX$ymin, IN_BBOX$xmax, IN_BBOX$ymax)
   })
 
