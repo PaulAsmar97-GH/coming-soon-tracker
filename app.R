@@ -434,8 +434,10 @@ type_label <- function(ds) {
   ds <- as.character(ds); lbl <- unname(TYPE_LABELS[ds])
   ifelse(is.na(lbl), ifelse(nzchar(ds), ds, "Coming Soon"), lbl)
 }
-# Confidence colors MATCH the Scenario tool: High=green, Medium=amber, Low=gray.
-CONF_COLORS <- c("High" = "#28a745", "Medium" = "#ffc107", "Low" = "#6c757d")
+# Tracker confidence palette = a PURPLE ramp (High darkest → Low lightest). Purple is
+# the "user-added" identity here and clashes with no status color. Independent of the
+# Scenario tool, which keeps its own confidence colors.
+CONF_COLORS <- c("High" = "#4A148C", "Medium" = "#7E57C2", "Low" = "#B39DDB")
 conf_color <- function(cl) { v <- unname(CONF_COLORS[as.character(cl)]); ifelse(is.na(v), "#6c757d", v) }
 
 # ---- Indiana boundary ------------------------------------------------------
@@ -520,6 +522,12 @@ make_popup <- function(r) {
   notes <- if (has(r$notes))
     sprintf("<div style='display:flex;gap:8px;margin-top:8px;background:#f7f9fc;border-radius:8px;padding:8px 10px'>%s<div style='font-size:11.5px;color:#566' >%s</div></div>",
             svg_icon("note", "#9aa3b2"), esc(r$notes)) else ""
+  # Confidence pill for added stations (shown next to the status badge when present).
+  conf_badge <- if (has(r$confidence_level))
+    sprintf("<span style='display:inline-flex;align-items:center;gap:4px;background:%s;color:%s;padding:3px 10px;border-radius:999px;font-size:11px;font-weight:800;letter-spacing:.3px;margin-left:6px'>%s CONFIDENCE</span>",
+            conf_color(r$confidence_level),
+            if (identical(as.character(r$confidence_level), "Low")) "#2E1A47" else "#ffffff",
+            esc(toupper(r$confidence_level))) else ""
   sprintf("<div style='font-family:Inter,Segoe UI,Arial;min-width:262px;max-width:312px'>
       <div style='display:flex;align-items:flex-start;gap:9px'>
         %s
@@ -529,14 +537,14 @@ make_popup <- function(r) {
         </div>
       </div>
       <div style='margin-top:9px'>
-        <span style='display:inline-flex;align-items:center;gap:5px;background:%s;color:#fff;padding:3px 11px;border-radius:999px;font-size:11px;font-weight:800;letter-spacing:.3px'>%s%s</span>
+        <span style='display:inline-flex;align-items:center;gap:5px;background:%s;color:#fff;padding:3px 11px;border-radius:999px;font-size:11px;font-weight:800;letter-spacing:.3px'>%s%s</span>%s
       </div>
       %s
       <div style='margin-top:6px'>%s%s%s%s%s</div>
       %s%s
     </div>",
     svg_icon("pin", r$color, 22), navy, esc(r$station_name), esc(r$address),
-    r$color, svg_icon("check", "#ffffff", 12), esc(toupper(r$disp)),
+    r$color, svg_icon("check", "#ffffff", 12), esc(toupper(r$disp)), conf_badge,
     plugchips,
     row("network", "Network", r$network), row("plug", "Ports", r$chargers),
     row("id", "PlugShare ID", r$location_id),
@@ -865,7 +873,7 @@ server <- function(input, output, session) {
     # Added ("custom") stations get a distinct VIOLET RING so they read as user-added,
     # and Coming-Soon customs are FILLED by confidence (match the Scenario palette:
     # High=green, Medium=amber, Low=gray). Master stations keep the neutral dark ring.
-    m$border  <- ifelse(isTRUE_vec(m$is_custom), INDOT$newcs, "#333333")
+    m$border  <- ifelse(isTRUE_vec(m$is_custom), "#FFFFFF", "#333333")
     m$mweight <- ifelse(isTRUE_vec(m$is_custom), 2.5, 1)
     conf_flag <- isTRUE_vec(m$is_custom) & m$cls == "nc" &
                  !is.na(m$confidence_level) & m$confidence_level != ""
@@ -1297,7 +1305,7 @@ server <- function(input, output, session) {
                 nzchar(as.character(r$confidence_level %||% "")))
               tags$span(class = "ns-confchip",
                         style = paste0("background:", conf_color(r$confidence_level), ";color:",
-                                       ifelse(r$confidence_level == "Medium", "#3a3000", "#fff")),
+                                       ifelse(r$confidence_level == "Low", "#2E1A47", "#fff")),
                         r$confidence_level))),
         tags$td(class = "ns-tc", r$state),
         tags$td(class = "ns-tc", substr(as.character(r$added_at), 1, 10)),
