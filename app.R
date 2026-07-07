@@ -446,13 +446,11 @@ type_label <- function(ds) {
 # "New Coming-Soon" value box (the added-stations category). Independent of the Scenario tool.
 CONF_COLORS <- c("High" = "#990000", "Medium" = "#ffc107", "Low" = "#6c757d")
 conf_color <- function(cl) { v <- unname(CONF_COLORS[as.character(cl)]); ifelse(is.na(v), "#6c757d", v) }
-# Confidence-level definitions, surfaced as an info tooltip next to the dropdown.
-CONF_HELP <- HTML(paste0("<b>High</b> &ndash; Site is constructed but not yet powered on<br>",
-                         "<b>Medium</b> &ndash; Plans exist<br>",
-                         "<b>Low</b> &ndash; Location announced"))
-conf_label <- function(txt = "Confidence level")
-  tagList(txt, " ",
-    bslib::tooltip(bs_icon("info-circle", class = "conf-info"), CONF_HELP, placement = "right"))
+# Confidence choices: the option LABEL carries the definition (shown in the dropdown),
+# while the stored VALUE stays High/Medium/Low for the rest of the app.
+CONF_CHOICES <- c("High: Site is constructed but not yet powered on" = "High",
+                  "Medium: Plans exist"                             = "Medium",
+                  "Low: Location announced"                         = "Low")
 
 # ---- Indiana boundary ------------------------------------------------------
 # Prefer the official INDOT shapefile (Indiana_State_Boundary_2020, UTM 16N) via {sf},
@@ -702,8 +700,8 @@ main_ui <- page_navbar(
                                     "Tesla Supercharger" = "Tesla_Supercharger",
                                     "R2 Proposal" = "Indiana R2 NEVI Proposals")),
             conditionalPanel("input.ns_type == 'Coming_Soon'",   # confidence only for Coming Soon
-              selectInput("ns_conf", conf_label(),
-                          choices = c("High","Medium","Low"), selected = "Medium"))),
+              selectInput("ns_conf", "Confidence level",
+                          choices = CONF_CHOICES, selected = "Medium"))),
           tags$div(class = "form-section-label", "PlugShare & charging"),
           layout_columns(col_widths = c(6, 6),
             textInput("ns_psid", "PlugShare location ID", placeholder = "e.g. 1090403"),
@@ -1448,8 +1446,8 @@ server <- function(input, output, session) {
                                     "R2 Proposal" = "Indiana R2 NEVI Proposals"),
                         selected = if (nzchar(r$data_source %||% "")) r$data_source else "Coming_Soon"),
             conditionalPanel(paste0("input['e_type_", id, "'] == 'Coming_Soon'"),
-              selectInput(paste0("e_conf_", id), conf_label("Confidence"),
-                          choices = c("High","Medium","Low"),
+              selectInput(paste0("e_conf_", id), "Confidence",
+                          choices = CONF_CHOICES,
                           selected = if (nzchar(r$confidence_level %||% "")) r$confidence_level else "Medium"))),
           layout_columns(col_widths = c(6, 6),
             textInput(paste0("e_psid_", id), "PlugShare location ID", value = r$location_id),
