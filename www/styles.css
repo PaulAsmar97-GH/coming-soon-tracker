@@ -232,9 +232,10 @@ body.app-authed #login-overlay{ display:none !important; }
 .btn-edit:hover{background:var(--navy);color:#fff}
 .btn-del{background:#fff;border:1px solid #d32f2f;color:#d32f2f}
 .btn-del:hover{background:#d32f2f;color:#fff}
-/* Stack the Status + confidence legends with equal width so their left edges line up */
+/* Stack the Status + confidence legends at top-right with equal width so both edges
+   line up (right edges are already pinned to the corner by leaflet's "topright"). */
 .info.legend.status-legend,
-.info.legend.conf-legend{min-width:176px;text-align:left}
+.info.legend.conf-legend{min-width:212px;box-sizing:border-box;white-space:nowrap}
 .ns-tmeta{margin-top:4px;display:flex;gap:5px;flex-wrap:wrap}
 .ns-typechip{font-size:10.5px;font-weight:700;color:var(--navy);background:#eef2f8;
   border:1px solid var(--border);border-radius:999px;padding:1px 8px}
