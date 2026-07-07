@@ -36,7 +36,8 @@ STATUS_API_TOKEN <- Sys.getenv("STATUS_API_TOKEN", "")
 
 INDOT <- list(navy = "#002F6C", navy_dark = "#001A40", gold = "#FFC72C",
               green = "#2E7D32", teal = "#17A2B8", red = "#DC3545", gray = "#787878",
-              amber = "#E8910C", newcs = "#7E57C2")   # violet = user-added "New Coming-Soon"
+              amber = "#E8910C", newcs = "#7E57C2",   # violet = user-added "New Coming-Soon"
+              brown = "#8D6E63")                       # Not-on-PlugShare (frees gray for Low confidence)
 
 # ---- Access credentials (shared login gate) --------------------------------
 # A single shared username/password gates the whole app. Defaults are provided so it
@@ -420,7 +421,7 @@ scrape_plugshare_status <- function(id) {
 isTRUE_vec <- function(x) !is.na(x) & x
 status_class <- function(op, ps) ifelse(op == "Yes", "op",
   ifelse(grepl("Repair", ps), "ur", ifelse(grepl("Not found", ps), "nf", "cs")))
-status_color <- function(cls) c(op = INDOT$green, cs = INDOT$teal, nf = INDOT$gray,
+status_color <- function(cls) c(op = INDOT$green, cs = INDOT$teal, nf = INDOT$brown,
                                 ur = INDOT$red, rv = INDOT$amber, nc = INDOT$newcs)[cls]
 status_label <- function(op, ps) ifelse(op == "Yes", "Operational",
   ifelse(ps == "", "Coming Soon", ps))
@@ -566,7 +567,7 @@ kpi_row <- function() layout_columns(col_widths = NULL, fill = FALSE,
   value_box("Under Repair", textOutput("kpi_ur", inline = TRUE),
             showcase = bs_icon("tools"), theme = value_box_theme(bg = INDOT$red, fg = "white")),
   value_box("Not on PlugShare", textOutput("kpi_nf", inline = TRUE),
-            showcase = bs_icon("question-circle-fill"), theme = value_box_theme(bg = INDOT$gray, fg = "white")))
+            showcase = bs_icon("question-circle-fill"), theme = value_box_theme(bg = INDOT$brown, fg = "white")))
 
 app_sidebar <- sidebar(width = 300, title = "Filters & actions", open = "open",
   div(class = "filter-section",
@@ -919,7 +920,7 @@ server <- function(input, output, session) {
         popup = vapply(seq_len(nrow(m)), function(i) make_popup(m[i, ]), character(1)),
         label = lapply(m$station_name, HTML)) %>%
         addLegend("topright",
-          colors = c(INDOT$green, INDOT$teal, INDOT$amber, INDOT$red, INDOT$gray),
+          colors = c(INDOT$green, INDOT$teal, INDOT$amber, INDOT$red, INDOT$brown),
           labels = c("Operational","Coming Soon","Needs Review","Under Repair","Not on PlugShare"),
           title = "Status", opacity = .9, className = "info legend status-legend")
       # Added-station confidence key (violet ring = user-added; fill = confidence)
@@ -927,7 +928,7 @@ server <- function(input, output, session) {
         proxy %>% addLegend("topright",   # stacks directly under the Status legend
           colors = c(CONF_COLORS[["High"]], CONF_COLORS[["Medium"]], CONF_COLORS[["Low"]]),
           labels = c("High", "Medium", "Low"),
-          title = "Added station — confidence", opacity = .9,
+          title = "Added station - confidence", opacity = .9,
           className = "info legend conf-legend")
       }
     }
@@ -1439,8 +1440,8 @@ server <- function(input, output, session) {
         label = lapply(paste0("<b>", htmlEscape(all$station_name), "</b><br>",
                               htmlEscape(all$disp)), HTML)) %>%
       addLegend("topright",
-        colors = c(INDOT$green, INDOT$teal, INDOT$newcs, INDOT$amber, INDOT$red, INDOT$gray),
-        labels = c("Operational","Coming Soon","New Coming-Soon","Needs Review","Under Repair","Not on PlugShare"),
+        colors = c(INDOT$green, INDOT$teal, INDOT$amber, INDOT$red, INDOT$brown),
+        labels = c("Operational","Coming Soon","Needs Review","Under Repair","Not on PlugShare"),
         title = "Status", opacity = .9, className = "info legend status-legend") %>%
       fitBounds(IN_BBOX$xmin, IN_BBOX$ymin, IN_BBOX$xmax, IN_BBOX$ymax)
   })
