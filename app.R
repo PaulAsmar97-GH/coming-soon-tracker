@@ -434,10 +434,10 @@ type_label <- function(ds) {
   ds <- as.character(ds); lbl <- unname(TYPE_LABELS[ds])
   ifelse(is.na(lbl), ifelse(nzchar(ds), ds, "Coming Soon"), lbl)
 }
-# Tracker confidence palette = a PURPLE ramp (High darkest → Low lightest). Purple is
-# the "user-added" identity here and clashes with no status color. Independent of the
-# Scenario tool, which keeps its own confidence colors.
-CONF_COLORS <- c("High" = "#4A148C", "Medium" = "#7E57C2", "Low" = "#B39DDB")
+# Tracker confidence palette: High = Indiana University crimson (#990000), Medium =
+# yellow, Low = gray. Purple is NOT a confidence color — it belongs only to the
+# "New Coming-Soon" value box (the added-stations category). Independent of the Scenario tool.
+CONF_COLORS <- c("High" = "#990000", "Medium" = "#ffc107", "Low" = "#6c757d")
 conf_color <- function(cl) { v <- unname(CONF_COLORS[as.character(cl)]); ifelse(is.na(v), "#6c757d", v) }
 
 # ---- Indiana boundary ------------------------------------------------------
@@ -526,7 +526,7 @@ make_popup <- function(r) {
   conf_badge <- if (has(r$confidence_level))
     sprintf("<span style='display:inline-flex;align-items:center;gap:4px;background:%s;color:%s;padding:3px 10px;border-radius:999px;font-size:11px;font-weight:800;letter-spacing:.3px;margin-left:6px'>%s CONFIDENCE</span>",
             conf_color(r$confidence_level),
-            if (identical(as.character(r$confidence_level), "Low")) "#2E1A47" else "#ffffff",
+            if (identical(as.character(r$confidence_level), "Medium")) "#3a3000" else "#ffffff",
             esc(toupper(r$confidence_level))) else ""
   sprintf("<div style='font-family:Inter,Segoe UI,Arial;min-width:262px;max-width:312px'>
       <div style='display:flex;align-items:flex-start;gap:9px'>
@@ -1305,7 +1305,7 @@ server <- function(input, output, session) {
                 nzchar(as.character(r$confidence_level %||% "")))
               tags$span(class = "ns-confchip",
                         style = paste0("background:", conf_color(r$confidence_level), ";color:",
-                                       ifelse(r$confidence_level == "Low", "#2E1A47", "#fff")),
+                                       ifelse(r$confidence_level == "Medium", "#3a3000", "#fff")),
                         r$confidence_level))),
         tags$td(class = "ns-tc", r$state),
         tags$td(class = "ns-tc", substr(as.character(r$added_at), 1, 10)),
