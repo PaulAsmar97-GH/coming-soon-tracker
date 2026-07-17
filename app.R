@@ -205,11 +205,246 @@ sync_operational_from_api <- function() {
   invisible(TRUE)
 }
 
+# =============================================================================
+# ArcGIS Online editable layers (Option B durable store) ----------------------
+# The Indiana NEVI Stations + R1 Awards hosted feature layers are the durable,
+# shared source of truth (replacing the Render status API). Every function below
+# is a SAFE NO-OP unless env ARC_SOURCE_ENABLED=true AND ARC_CLIENT_ID /
+# ARC_CLIENT_SECRET are set, so the app behaves exactly as before until enabled.
+# Design: the layers are tiny (145 / 28 rows) so we read the whole layer, match a
+# row by its natural key (address for stations), and do surgical OBJECTID-based
+# update/add/delete. Real ArcGIS field names + types come straight from the read,
+# so we never guess at ArcGIS's name sanitization on the write side.
+# =============================================================================
+ARC_ENABLED      <- identical(tolower(Sys.getenv("ARC_SOURCE_ENABLED", "")), "true")
+ARC_PORTAL       <- Sys.getenv("ARC_PORTAL", "https://hntbcorp.maps.arcgis.com")
+ARC_STATIONS_URL <- Sys.getenv("ARC_STATIONS_URL",
+  "https://services.arcgis.com/rD2ylXRs80UroD90/arcgis/rest/services/Indiana_NEVI_Stations/FeatureServer/0")
+ARC_AWARDS_URL   <- Sys.getenv("ARC_AWARDS_URL",
+  "https://services.arcgis.com/rD2ylXRs80UroD90/arcgis/rest/services/Indiana_R1_Awards/FeatureServer/0")
+
+# Canonical column names (as the original CSV headers read.csv-style). Used to rename
+# ArcGIS's sanitized field names back to what the app's code expects.
+STATION_COLS <- c("station_name","site_type","status","address","state","longitude",
+  "latitude","network","ccs1_ports","ccs1_power_per_port","nacs_ports","nacs_power_per_port",
+  "charger_count","total_power","amenities","open_24_7","last_updated","user_feedback",
+  "NEVI_creditable","Coming_Soon_Status","SDL_notes","X1.Mile","X3.Miles","X5.Miles",
+  "PlugShare_Operational","open_date")
+AWARD_COLS <- c("Site.","DES.","Contract.Prefix","Contract.","Applicant","Location",
+  "Site.Address","Site.Host","EVSE.Supplier","EVSE.Installer.Contractor",
+  "Number.of.Funded.Ports","Total.Number.of.Ports","Total.Power..kW.",
+  "Existing.Charging.Infra","Utility.Company","Existing.Charging.Infrastructure",
+  "Longitude","Latitude")
+
+arc_ready <- function() {
+  ARC_ENABLED &&
+    requireNamespace("arcgislayers", quietly = TRUE) &&
+    requireNamespace("arcgisutils", quietly = TRUE) &&
+    requireNamespace("sf", quietly = TRUE) &&
+    nzchar(Sys.getenv("ARC_CLIENT_ID"))
+}
+.arc_authed <- FALSE
+.arc_auth <- function() {
+  if (.arc_authed) return(invisible(TRUE))
+  arcgisutils::set_arc_token(arcgisutils::auth_client(
+    client = Sys.getenv("ARC_CLIENT_ID"),
+    secret = Sys.getenv("ARC_CLIENT_SECRET"),
+    host   = ARC_PORTAL))
+  .arc_authed <<- TRUE
+  invisible(TRUE)
+}
+.arc_norm <- function(x) gsub("[^a-z0-9]", "", tolower(x))
+
+# Cache each layer's opened handle + its sf snapshot (with geometry, real field
+# names, and the OID column). Invalidate the snapshot after any write.
+.arc_lyr_cache  <- new.env(parent = emptyenv())
+.arc_snap_cache <- new.env(parent = emptyenv())
+arc_layer <- function(url) {
+  if (is.null(.arc_lyr_cache[[url]])) { .arc_auth(); .arc_lyr_cache[[url]] <- arcgislayers::arc_open(url) }
+  .arc_lyr_cache[[url]]
+}
+arc_snapshot <- function(url, refresh = FALSE) {
+  if (refresh || is.null(.arc_snap_cache[[url]])) {
+    .arc_auth()
+    sfx <- arcgislayers::arc_read(url)
+    .arc_snap_cache[[url]] <- sfx
+  }
+  .arc_snap_cache[[url]]
+}
+# Read a layer as a plain data.frame with canonical (CSV-style) column names — a
+# drop-in for the old read.csv() calls so downstream code is unchanged.
+arc_canonical_df <- function(url, canonical_cols) {
+  sfx <- arc_snapshot(url)
+  df  <- as.data.frame(sf::st_drop_geometry(sfx), stringsAsFactors = FALSE)
+  lut <- stats::setNames(canonical_cols, .arc_norm(canonical_cols))
+  nm  <- names(df); for (i in seq_along(nm)) { k <- .arc_norm(nm[i]); if (!is.na(lut[k])) nm[i] <- lut[k] }
+  names(df) <- nm; df
+}
+# Real ArcGIS column name for a canonical name (matched normalized); NA if absent.
+.arc_col <- function(sfx, canonical) {
+  nm <- names(sfx); hit <- nm[.arc_norm(nm) == .arc_norm(canonical)]
+  if (length(hit)) hit[1] else NA_character_
+}
+.arc_oid_col <- function(sfx) { nm <- names(sfx); hit <- nm[.arc_norm(nm) == "objectid"]; if (length(hit)) hit[1] else NA_character_ }
+# Row index in the snapshot whose key_field equals key_value (case/space-insensitive).
+.arc_match_row <- function(sfx, key_field, key_value) {
+  kc <- .arc_col(sfx, key_field); if (is.na(kc)) return(integer(0))
+  which(trimws(tolower(as.character(sfx[[kc]]))) == trimws(tolower(key_value)))
+}
+# Coerce a value to the target column's type so we never send a string to an
+# Integer/Double field (which ArcGIS would reject).
+.arc_coerce <- function(v, col) {
+  if (is.integer(col)) return(suppressWarnings(as.integer(v)))
+  if (is.numeric(col)) return(suppressWarnings(as.numeric(v)))
+  as.character(v)
+}
+# Map Tracker station fields (a data.frame row or named list carrying station_name,
+# address, state, network, chargers, open_date, notes, data_source, confidence_level)
+# onto the ArcGIS Stations canonical fields. Used by Add Station and Edit (a new or
+# fully-specified row). charger_count is only included when it parses as an integer.
+arc_station_fields <- function(x) {
+  g  <- function(k) { v <- x[[k]]; if (is.null(v) || length(v) == 0 || is.na(v)) "" else trimws(as.character(v)) }
+  ds <- g("data_source"); if (!nzchar(ds)) ds <- "Coming_Soon"
+  # Map the Add-Station type to the exact fields Scenario's classifier reads, so each
+  # type lands in the right Scenario layer:
+  #   Coming_Soon / R2 Proposal -> TBD + status "Coming Soon"  (future stations)
+  #   NEVI_Creditable_Stations  -> NEVI_creditable = Y
+  #   Tesla_Supercharger        -> network text contains "Tesla" (Scenario keys on that)
+  #   anything else             -> operational / other
+  # (NEVI Awarded Sites are routed to the Awards layer instead — see the Add handler.)
+  nevi <- switch(ds,
+    "Coming_Soon" = "TBD", "Indiana R2 NEVI Proposals" = "TBD",
+    "NEVI_Creditable_Stations" = "Y", "Tesla_Supercharger" = "N", "N")
+  status <- if (ds %in% c("Coming_Soon", "Indiana R2 NEVI Proposals")) "Coming Soon" else "Operational"
+  cs_status <- if (ds == "Coming_Soon")
+    switch(g("confidence_level"), "High" = "Construction", "Medium" = "Announced", "Low" = "Announced", "") else ""
+  network <- g("network")
+  if (ds == "Tesla_Supercharger" && !grepl("tesla", tolower(network)))
+    network <- if (nzchar(network)) paste0(network, " / Tesla") else "Tesla"
+  out <- list(station_name = g("station_name"), address = g("address"), state = g("state"),
+              network = network, status = status, NEVI_creditable = nevi,
+              Coming_Soon_Status = cs_status, open_date = g("open_date"), SDL_notes = g("notes"))
+  ch <- suppressWarnings(as.integer(g("chargers")))
+  if (!is.na(ch)) out$charger_count <- ch
+  out
+}
+# Map an Add-Station record onto the ArcGIS R1 Awards layer fields, used when the
+# chosen type is "NEVI Awarded Sites" (Scenario reads awarded sites from that layer,
+# not the stations layer). Only the fields the station form can supply are set.
+arc_award_fields <- function(x) {
+  g <- function(k) { v <- x[[k]]; if (is.null(v) || length(v) == 0 || is.na(v)) "" else trimws(as.character(v)) }
+  out <- list("Site.Host" = g("station_name"), "Site.Address" = g("address"),
+              "Applicant" = g("station_name"), "Location" = g("state"))
+  ch <- suppressWarnings(as.integer(g("chargers")))
+  if (!is.na(ch)) out[["Number.of.Funded.Ports"]] <- ch
+  out
+}
+
+# Update fields on the row identified by key_field=key_value. `fields` is a named
+# list of canonical_name -> new value. Returns TRUE if a row was updated.
+arc_update <- function(url, key_field, key_value, fields) {
+  if (!arc_ready()) return(FALSE)
+  tryCatch({
+    sfx <- arc_snapshot(url)
+    idx <- .arc_match_row(sfx, key_field, key_value)
+    if (!length(idx)) return(FALSE)
+    oid <- .arc_oid_col(sfx)
+    row <- sfx[idx[1], , drop = FALSE]
+    real_changed <- character(0)
+    for (n in names(fields)) {
+      rc <- .arc_col(sfx, n)
+      if (!is.na(rc)) { row[[rc]] <- .arc_coerce(fields[[n]], sfx[[rc]]); real_changed <- c(real_changed, rc) }
+    }
+    if (!length(real_changed)) return(FALSE)
+    upd <- row[, unique(c(oid, real_changed)), drop = FALSE]   # OID + changed cols (keeps geometry)
+    arcgislayers::update_features(arc_layer(url), upd)
+    arc_snapshot(url, refresh = TRUE)
+    TRUE
+  }, error = function(e) { message("ArcGIS update failed: ", conditionMessage(e)); FALSE })
+}
+
+# Update fields on the row with the given ObjectId (used by the Awards editor, which
+# has no natural text key). `fields` = named list canonical_name -> value.
+arc_update_oid <- function(url, oid, fields) {
+  if (!arc_ready()) return(FALSE)
+  tryCatch({
+    sfx  <- arc_snapshot(url)
+    oidc <- .arc_oid_col(sfx)
+    idx  <- which(as.integer(sfx[[oidc]]) == as.integer(oid))
+    if (!length(idx)) return(FALSE)
+    row  <- sfx[idx[1], , drop = FALSE]; real_changed <- character(0)
+    for (n in names(fields)) {
+      rc <- .arc_col(sfx, n)
+      if (!is.na(rc)) { row[[rc]] <- .arc_coerce(fields[[n]], sfx[[rc]]); real_changed <- c(real_changed, rc) }
+    }
+    if (!length(real_changed)) return(FALSE)
+    upd <- row[, unique(c(oidc, real_changed)), drop = FALSE]
+    arcgislayers::update_features(arc_layer(url), upd)
+    arc_snapshot(url, refresh = TRUE)
+    TRUE
+  }, error = function(e) { message("ArcGIS update(oid) failed: ", conditionMessage(e)); FALSE })
+}
+# Delete the row with the given ObjectId. Returns TRUE if deleted.
+arc_delete_oid <- function(url, oid) {
+  if (!arc_ready()) return(FALSE)
+  tryCatch({
+    arcgislayers::delete_features(arc_layer(url), object_ids = as.integer(oid))
+    arc_snapshot(url, refresh = TRUE)
+    TRUE
+  }, error = function(e) { message("ArcGIS delete(oid) failed: ", conditionMessage(e)); FALSE })
+}
+
+# Delete the row identified by key_field=key_value. Returns TRUE if deleted.
+arc_delete <- function(url, key_field, key_value) {
+  if (!arc_ready()) return(FALSE)
+  tryCatch({
+    sfx <- arc_snapshot(url)
+    idx <- .arc_match_row(sfx, key_field, key_value)
+    if (!length(idx)) return(FALSE)
+    oid <- .arc_oid_col(sfx)
+    ids <- as.integer(sfx[[oid]][idx])
+    arcgislayers::delete_features(arc_layer(url), object_ids = ids)
+    arc_snapshot(url, refresh = TRUE)
+    TRUE
+  }, error = function(e) { message("ArcGIS delete failed: ", conditionMessage(e)); FALSE })
+}
+
+# Add a new feature. `fields` = named list canonical_name -> value; lon/lat build
+# the point geometry in the layer's own CRS. Returns TRUE on success.
+arc_add <- function(url, fields, lon, lat) {
+  if (!arc_ready()) return(FALSE)
+  tryCatch({
+    sfx <- arc_snapshot(url)
+    tmpl <- sfx[1, , drop = FALSE]                       # copy schema/types from an existing row
+    oid  <- .arc_oid_col(sfx)
+    gcol <- attr(sfx, "sf_column")                       # the geometry column (must NOT be blanked)
+    for (cc in setdiff(names(tmpl), c(oid, gcol))) tmpl[[cc]][1] <- NA   # blank the attributes
+    for (n in names(fields)) { rc <- .arc_col(sfx, n); if (!is.na(rc)) tmpl[[rc]][1] <- .arc_coerce(fields[[n]], sfx[[rc]]) }
+    pt <- sf::st_transform(
+      sf::st_sfc(sf::st_point(c(as.numeric(lon), as.numeric(lat))), crs = 4326),
+      sf::st_crs(sfx))
+    sf::st_geometry(tmpl) <- pt
+    if (!is.na(oid)) tmpl <- tmpl[, setdiff(names(tmpl), oid), drop = FALSE]  # let service assign OBJECTID
+    arcgislayers::add_features(arc_layer(url), tmpl)
+    arc_snapshot(url, refresh = TRUE)
+    TRUE
+  }, error = function(e) { message("ArcGIS add failed: ", conditionMessage(e)); FALSE })
+}
+
 # ---- base data from master + verifications ----------------------------------
 build_base <- function() {
   e <- new.env(); sys.source(find_file("verifications.R"), envir = e)
   VERIF <- e$VERIF; verif_idx <- e$verif_idx
-  raw <- read.csv(find_file("master_Data.csv"), stringsAsFactors = FALSE, fileEncoding = "latin1")
+  # ArcGIS is the source of truth. Fall back to a local CSV only if one is present
+  # (dev without credentials); otherwise a clear error rather than silent emptiness.
+  raw <- if (arc_ready()) {
+    arc_canonical_df(ARC_STATIONS_URL, STATION_COLS)
+  } else if (file.exists(find_file("master_Data.csv"))) {
+    read.csv(find_file("master_Data.csv"), stringsAsFactors = FALSE, fileEncoding = "latin1")
+  } else {
+    stop("No station data source: set ARC_SOURCE_ENABLED=true with ArcGIS credentials ",
+         "(master_Data.csv has been removed).")
+  }
   md <- raw
   names(md)[names(md) == "NEVI_creditable"]       <- "nevi_creditable"
   names(md)[names(md) == "Coming_Soon_Status"]    <- "coming_soon_status"
@@ -734,6 +969,24 @@ main_ui <- page_navbar(
           tags$div(class = "form-section-label", "Recently added"),
           uiOutput("ns_recent"))))),
 
+  nav_panel(tagList(bs_icon("award-fill"), " R1 Awards"),
+    card(full_screen = TRUE,
+      card_header(
+        tags$span(tags$b("Indiana R1 NEVI Awards"), class = "me-auto"),
+        tags$div(class = "ms-auto", style = "display:flex; gap:6px",
+          actionButton("aw_add_open", tagList(bs_icon("plus-circle"), " Add award"),
+                       class = "btn btn-sm btn-gold"),
+          actionButton("aw_delete", tagList(bs_icon("trash3"), " Delete selected"),
+                       class = "btn btn-sm btn-outline-danger"),
+          actionButton("aw_reload", tagList(bs_icon("arrow-clockwise"), " Reload"),
+                       class = "btn btn-sm btn-outline-secondary"))),
+      card_body(
+        tags$div(class = "muted", style = "margin-bottom:8px",
+          "Edit any cell directly — changes save to the ArcGIS Awards layer immediately. ",
+          "Select a row and click ", tags$b("Delete selected"), " to remove it, or ",
+          tags$b("Add award"), " to create a new record. The ObjectId column is read-only."),
+        withSpinner(DTOutput("awards_tbl"), color = INDOT$navy, type = 8)))),
+
   nav_spacer(),
   nav_item(
     actionButton("logout_btn", tagList(bs_icon("box-arrow-right"), " Logout"),
@@ -759,7 +1012,9 @@ main_ui <- page_navbar(
           div(class = "about-card2", bs_icon("ev-front-fill"),
               tags$div(tags$b("PlugShare"), tags$p("Per-station detail plus a link to the live listing."))),
           div(class = "about-card2", bs_icon("plus-circle-fill"),
-              tags$div(tags$b("Add Station"), tags$p("Add a new station of any type."))))),
+              tags$div(tags$b("Add Station"), tags$p("Add a new station of any type."))),
+          div(class = "about-card2", bs_icon("award-fill"),
+              tags$div(tags$b("R1 Awards"), tags$p("Edit, add, or delete Indiana R1 NEVI award records."))))),
       div(class = "about-sec",
         div(class = "about-h", bs_icon("diagram-3-fill"),
             tags$span("How a station reaches the Scenario Analysis tool")),
@@ -807,16 +1062,34 @@ main_ui <- page_navbar(
           "Under Repair (red), Not on PlugShare (brown). ", tags$b("Added stations"),
           " carry a white ring and are colored by confidence - High (crimson), Medium (yellow), Low (gray).")),
       div(class = "about-sec",
-        div(class = "about-h", bs_icon("hdd-network-fill"), tags$span("Shared, durable & live")),
+        div(class = "about-h", bs_icon("award-fill"), tags$span("Editing R1 award records")),
         tags$ul(class = "about-list",
-          tags$li(tags$b("Shared & durable:"), " edits and added stations live in SQLite and are ",
-                  "mirrored to a shared API on a persistent disk - they survive restarts and are ",
-                  "shared across everyone using the tool."),
+          tags$li(tags$b("Edit any field:"), " on the ", tags$b("R1 Awards"), " tab, ",
+                  tags$b("double-click a cell"), ", type the new value, and press Enter - it saves to ",
+                  "the ArcGIS Awards layer immediately."),
+          tags$li(tags$b("Add an award:"), " click ", tags$b("Add award"), ", fill in the fields ",
+                  "(Longitude & Latitude are required), and save - a new point is created on the layer."),
+          tags$li(tags$b("Delete an award:"), " select its row and click ", tags$b("Delete selected"), "."),
+          tags$li("You can also add a NEVI Awarded site from ", tags$b("Add Station"),
+                  " - it is routed to the Awards layer automatically."))),
+      div(class = "about-sec",
+        div(class = "about-h", bs_icon("hdd-network-fill"), tags$span("ArcGIS integration & how it's shared")),
+        tags$ul(class = "about-list",
+          tags$li(tags$b("Single source of truth:"), " stations and awards live in two ",
+                  tags$b("ArcGIS Online hosted feature layers"), " (Indiana NEVI Stations & Indiana R1 Awards). ",
+                  "The Tracker reads from them and writes every change straight back."),
+          tags$li(tags$b("Live link to Scenario:"), " confirming a station operational sets ",
+                  tags$code("PlugShare_Operational = Yes"), " on the layer; the Scenario Analysis tool reads ",
+                  "the same layer and shows it in the ", tags$b("Post-March 2026"),
+                  " layer on its next refresh (its ", tags$b("Refresh Data"), " button). Adds and deletes ",
+                  "flow through the same way - no CSV editing, no re-upload."),
+          tags$li(tags$b("Editable in ArcGIS Pro / Online, too:"), " because the data is a standard hosted ",
+                  "feature layer, you (or GIS staff) can open, symbolize, query, and edit it directly in ",
+                  tags$b("ArcGIS Pro"), " or the ", tags$b("Map Viewer"),
+                  " - changes made there and here are one and the same dataset."),
           tags$li(tags$b("Live auto-update:"), " ", tags$b("Check all stations now"),
                   " re-reads each Coming Soon station's PlugShare page and flags any that stop ",
-                  "saying \"Coming Soon\"."),
-          tags$li(tags$b("Permanent record:"), " confirmed operational stations should be promoted to ",
-                  tags$code("master_Data.csv"), "."))),
+                  "saying \"Coming Soon\" for review."))),
       div(class = "about-note", bs_icon("info-circle-fill"),
         tags$span("PlugShare blocks iframe embedding, so the PlugShare tab recreates the listing with ",
                   "an ESRI map plus the data we hold, and deep-links to the live page.")))))
@@ -1089,11 +1362,20 @@ server <- function(input, output, session) {
   }, server = FALSE)
   field_map <- c("PlugShare status"="ps_status","Operational"="operational",
                  "Network"="network","Ports"="chargers","Notes"="notes")
+  # Tracking field -> ArcGIS Stations canonical field, so an inline table edit also
+  # writes through to the shared layer.
+  arc_cell_map <- c(ps_status="status", operational="PlugShare_Operational",
+                    network="network", chargers="charger_count", notes="SDL_notes")
   observeEvent(input$tbl_cell_edit, {
     info <- input$tbl_cell_edit; df <- dt_df(); cn <- names(df)[info$col + 1]
     if (cn %in% names(field_map)) {
-      update_cell(df$station_id[info$row], field_map[[cn]], info$value)
+      sid <- df$station_id[info$row]; tfield <- field_map[[cn]]
+      update_cell(sid, tfield, info$value)
       rv$track <- read_tracking()
+      arc_addr <- merged()[merged()$station_id == sid, ][1, ]$address   # mirror the edit to ArcGIS
+      afield   <- unname(arc_cell_map[tfield])
+      if (!is.na(afield) && !is.null(arc_addr) && !is.na(arc_addr) && nzchar(arc_addr))
+        arc_update(ARC_STATIONS_URL, "address", arc_addr, setNames(list(info$value), afield))
     }
   })
   observeEvent(input$refresh, { rv$track <- read_tracking() })
@@ -1231,7 +1513,9 @@ server <- function(input, output, session) {
           actionButton(paste0("confirm_", r$station_id), HTML("&#9313; Confirm operational"),
                        class = "btn btn-sm btn-success"),
           actionButton(paste0("dismiss_", r$station_id), "Still coming soon",
-                       class = "btn btn-sm btn-outline-secondary")))
+                       class = "btn btn-sm btn-outline-secondary"),
+          actionButton(paste0("del_", r$station_id), "Delete",
+                       class = "btn btn-sm btn-outline-danger")))
     }))
     # --- Part B: confirmed this session — one-click undo (test/demo reset) ---
     undo_part <- if (nrow(cdf) > 0)
@@ -1254,7 +1538,9 @@ server <- function(input, output, session) {
             div(class = "rc-actions",
               actionButton(paste0("reset_", r$station_id),
                            HTML("&#8634; Reset to Coming Soon"),
-                           class = "btn btn-sm btn-outline-warning")))
+                           class = "btn btn-sm btn-outline-warning"),
+              actionButton(paste0("del_", r$station_id), "Delete",
+                           class = "btn btn-sm btn-outline-danger")))
         }))
     else NULL
     tagList(review_part, undo_part)
@@ -1265,16 +1551,69 @@ server <- function(input, output, session) {
   wire_station <- function(id) {
     if (!is.null(wired_env[[id]])) return(invisible())
     wired_env[[id]] <- TRUE
+    # Confirm opens a short dialog to fill in / confirm the station's live details
+    # (network + ports) so that info lands in the ArcGIS layer and shows in the
+    # Scenario tool's popup — addressing "missing info when promoted to operational".
     observeEvent(input[[paste0("confirm_", id)]], {
-      row <- merged()[merged()$station_id == id, ][1, ]   # the confirmed station's row
-      nm  <- row$station_name
-      confirm_operational(id); rv$track <- read_tracking() # existing: save locally
-      post_operational(id, row$address,                    # NEW: push to the shared API
-                       if (!is.null(row$open_date)) row$open_date else "")
+      row <- merged()[merged()$station_id == id, ][1, ]
+      showModal(modalDialog(
+        title = tagList(HTML("&#9313; "), "Confirm operational"),
+        div(class = "addform",
+          tags$p(tags$b(row$station_name), tags$br(),
+                 tags$span(class = "muted", row$address)),
+          layout_columns(col_widths = c(6, 6),
+            textInput(paste0("cop_net_", id), "Network", value = row$network %||% ""),
+            textInput(paste0("cop_ports_", id), "Ports / chargers", value = row$chargers %||% "")),
+          textInput(paste0("cop_open_", id), "Open date (optional)", value = row$open_date %||% ""),
+          tags$div(class = "muted", style = "font-size:12px",
+            "These fill in the station details shown in the Scenario tool's map popup. ",
+            "Confirming marks it Operational and moves it to the Post-March 2026 layer.")),
+        footer = tagList(modalButton("Cancel"),
+          actionButton(paste0("confirmok_", id), HTML("&#9313; Confirm operational"),
+                       class = "btn btn-success")),
+        easyClose = TRUE))
+    }, ignoreInit = TRUE)
+    observeEvent(input[[paste0("confirmok_", id)]], {
+      row   <- merged()[merged()$station_id == id, ][1, ]
+      nm    <- row$station_name
+      net   <- trimws(as.character(input[[paste0("cop_net_", id)]]   %||% ""))
+      ports <- trimws(as.character(input[[paste0("cop_ports_", id)]] %||% ""))
+      opend <- trimws(as.character(input[[paste0("cop_open_", id)]]  %||% ""))
+      confirm_operational(id)                              # local: mark operational
+      if (nzchar(net))   update_cell(id, "network",  net)  # persist entered details locally
+      if (nzchar(ports)) update_cell(id, "chargers", ports)
+      rv$track <- read_tracking()
+      post_operational(id, row$address, opend)             # Render (legacy)
+      af <- list(PlugShare_Operational = "Yes", status = "Operational")  # ArcGIS write
+      if (nzchar(net))   af$network       <- net
+      if (nzchar(ports)) af$charger_count <- ports
+      arc_update(ARC_STATIONS_URL, "address", row$address, af)
+      removeModal()
       showNotification(HTML(paste0("<b>", htmlEscape(nm), "</b> confirmed Operational.<br>",
-        "<span style='font-size:11px'>Saved to the tracker &amp; pushed to the status API — ",
-        "promote to master_Data.csv after review.</span>")),
+        "<span style='font-size:11px'>Details saved to the ArcGIS layer — the Scenario tool ",
+        "shows it in the Post-March 2026 layer on its next refresh.</span>")),
         type = "message", duration = 8)
+    }, ignoreInit = TRUE)
+    # Delete a station entirely (from the ArcGIS layer + local overlay). Works for ANY
+    # station in the queue, not just user-added ones. Opens a confirm dialog first.
+    observeEvent(input[[paste0("del_", id)]], {
+      row <- merged()[merged()$station_id == id, ][1, ]
+      showModal(modalDialog(title = "Delete station?",
+        tags$p(HTML(paste0("Permanently remove <b>", htmlEscape(row$station_name),
+          "</b> from the ArcGIS layer and the tracker? This cannot be undone."))),
+        footer = tagList(modalButton("Cancel"),
+          actionButton(paste0("delok_", id), "Delete", class = "btn btn-danger")),
+        easyClose = TRUE))
+    }, ignoreInit = TRUE)
+    observeEvent(input[[paste0("delok_", id)]], {
+      row  <- merged()[merged()$station_id == id, ][1, ]
+      addr <- row$address
+      arc_delete(ARC_STATIONS_URL, "address", addr)        # remove from the ArcGIS layer
+      delete_custom_station(id); delete_operational(id); api_delete_station(id)  # local + legacy
+      su <- stations_rv(); stations_rv(su[su$station_id != id, , drop = FALSE])
+      rv$track <- read_tracking(); removeModal()
+      showNotification(HTML(paste0("<b>", htmlEscape(row$station_name),
+        "</b> deleted from the ArcGIS layer and tracker.")), type = "message", duration = 6)
     }, ignoreInit = TRUE)
     observeEvent(input[[paste0("dismiss_", id)]], {
       # "Still coming soon" = NOT operational, so also clear it from the API (safe
@@ -1287,6 +1626,8 @@ server <- function(input, output, session) {
       nm  <- row$station_name
       reset_review(id); rv$track <- read_tracking()  # local: back to "needs review"
       delete_operational(id)                         # API: drop it (Scenario clears on refresh)
+      arc_update(ARC_STATIONS_URL, "address", row$address,   # ArcGIS: clear the operational flag
+                 list(PlugShare_Operational = "", status = "Coming Soon"))
       showNotification(HTML(paste0("<b>", htmlEscape(nm), "</b> reset to Coming Soon.<br>",
         "<span style='font-size:11px'>Returned to the review queue &amp; removed from the status API — ",
         "the Scenario tool drops it on its next refresh.</span>")),
@@ -1349,6 +1690,12 @@ server <- function(input, output, session) {
                      text = paste("Save failed:", htmlEscape(conditionMessage(e))))); FALSE })
     if (!ok) return()
     api_save_station(rec)   # durable copy on the Render disk (survives restarts)
+    # Route to the correct ArcGIS layer: NEVI Awarded sites -> Awards layer (where
+    # Scenario reads them); every other type -> Stations layer.
+    if (identical(dsrc, "NEVI Awarded Sites"))
+      arc_add(ARC_AWARDS_URL, arc_award_fields(rec), rec$lon, rec$lat)
+    else
+      arc_add(ARC_STATIONS_URL, arc_station_fields(rec), rec$lon, rec$lat)
     # Coming Soon customs join the live map/review universe; other types are passthrough.
     brow <- custom_to_base(rec)
     if (!is.null(brow)) {
@@ -1417,8 +1764,11 @@ server <- function(input, output, session) {
         easyClose = TRUE))
     }, ignoreInit = TRUE)
     observeEvent(input[[paste0("cdelok_", id)]], {
+      cs0 <- read_custom_stations(); r0 <- cs0[cs0$station_id == id, ]   # grab address BEFORE delete
+      addr0 <- if (nrow(r0)) r0$address[1] else ""
       delete_custom_station(id); delete_operational(id)   # also clear API if ever confirmed
       api_delete_station(id)                               # remove from the durable registry too
+      if (nzchar(addr0)) arc_delete(ARC_STATIONS_URL, "address", addr0)  # remove from the ArcGIS layer
       su <- stations_rv(); stations_rv(su[su$station_id != id, , drop = FALSE])
       rv$track <- read_tracking(); removeModal()
       showNotification("Station deleted.", type = "message", duration = 4)
@@ -1479,6 +1829,8 @@ server <- function(input, output, session) {
       update_custom_station(id, f)
       cur <- read_custom_stations(); cr <- cur[cur$station_id == id, ]
       if (nrow(cr)) api_save_station(cr[1, , drop = FALSE])   # push the edit to the durable API
+      if (nrow(cr)) arc_update(ARC_STATIONS_URL, "address", cr$address[1],  # push the edit to ArcGIS
+                               arc_station_fields(cr[1, , drop = FALSE]))
       # refresh this station's identity row in the live universe
       su <- stations_rv(); i <- which(su$station_id == id)
       if (length(i) == 1) {
@@ -1498,6 +1850,102 @@ server <- function(input, output, session) {
     }, ignoreInit = TRUE)
   }
   observe({ rv$track; for (cid in read_custom_stations()$station_id) wire_custom(cid) })
+
+  # ---- R1 Awards editor (ArcGIS Awards layer: edit any field / add / delete) -----
+  awards_rv <- reactiveVal(NULL)
+  load_awards <- function(refresh = FALSE) {
+    if (!arc_ready()) return(data.frame())
+    if (refresh) arc_snapshot(ARC_AWARDS_URL, TRUE)
+    df   <- arc_canonical_df(ARC_AWARDS_URL, AWARD_COLS)
+    oidn <- names(df)[.arc_norm(names(df)) == "objectid"]
+    if (length(oidn)) df <- df[, c(oidn, setdiff(names(df), oidn)), drop = FALSE]  # ObjectId first
+    df
+  }
+  observe({ if (is.null(awards_rv())) awards_rv(load_awards()) })
+  observeEvent(input$aw_reload, {
+    awards_rv(load_awards(refresh = TRUE))
+    showNotification("Awards reloaded from ArcGIS.", type = "message", duration = 3)
+  })
+  output$awards_tbl <- renderDT({
+    df <- awards_rv(); req(!is.null(df))
+    if (nrow(df) == 0)
+      return(datatable(data.frame(Message = "No awards to show (or ArcGIS is not enabled)."),
+                       rownames = FALSE, options = list(dom = "t")))
+    datatable(df, rownames = FALSE, selection = "single",
+      editable = list(target = "cell", disable = list(columns = 0)),   # ObjectId read-only
+      options = list(scrollX = TRUE, pageLength = 10, dom = "tip"))
+  }, server = FALSE)
+  observeEvent(input$awards_tbl_cell_edit, {
+    info <- input$awards_tbl_cell_edit
+    df   <- awards_rv(); req(!is.null(df), nrow(df) > 0)
+    colname <- names(df)[info$col + 1]
+    if (identical(.arc_norm(colname), "objectid")) return()      # never edit the key
+    oid <- df[[1]][info$row]
+    ok  <- arc_update_oid(ARC_AWARDS_URL, oid, setNames(list(info$value), colname))
+    if (ok) {
+      df[info$row, colname] <- info$value; awards_rv(df)
+      showNotification(sprintf("Saved %s.", colname), type = "message", duration = 3)
+    } else {
+      showNotification("Save failed (check ArcGIS connection).", type = "error", duration = 5)
+      awards_rv(load_awards(refresh = TRUE))   # re-sync so the table matches the layer
+    }
+  })
+  aw_fid <- function(col) paste0("awadd_", gsub("[^A-Za-z0-9]", "_", col))
+  observeEvent(input$aw_add_open, {
+    fields <- lapply(AWARD_COLS, function(c) textInput(aw_fid(c), c, value = ""))
+    showModal(modalDialog(title = tagList(bs_icon("plus-circle"), " Add R1 award"), size = "l",
+      div(class = "addform",
+        tags$div(class = "muted", style = "margin-bottom:8px",
+          "Longitude and Latitude are required — they place the point on the map."),
+        do.call(tagList, fields)),
+      footer = tagList(modalButton("Cancel"),
+        actionButton("aw_add_save", "Add award", class = "btn btn-gold")),
+      easyClose = FALSE))
+  })
+  observeEvent(input$aw_add_save, {
+    vals <- setNames(lapply(AWARD_COLS, function(c) trimws(as.character(input[[aw_fid(c)]] %||% ""))),
+                     AWARD_COLS)
+    lon <- suppressWarnings(as.numeric(vals[["Longitude"]]))
+    lat <- suppressWarnings(as.numeric(vals[["Latitude"]]))
+    if (is.na(lon) || is.na(lat)) {
+      showNotification("Longitude and Latitude are required and must be numeric.",
+                       type = "error", duration = 5); return()
+    }
+    fields <- vals[setdiff(AWARD_COLS, c("Longitude", "Latitude"))]   # geometry from lon/lat
+    ok <- arc_add(ARC_AWARDS_URL, fields, lon, lat)
+    if (ok) {
+      removeModal(); awards_rv(load_awards(refresh = TRUE))
+      showNotification("Award added to the ArcGIS layer.", type = "message", duration = 5)
+    } else {
+      showNotification("Add failed (check ArcGIS connection).", type = "error", duration = 6)
+    }
+  })
+  observeEvent(input$aw_delete, {
+    df <- awards_rv(); sel <- input$awards_tbl_rows_selected
+    if (is.null(sel) || length(sel) != 1) {
+      showNotification("Select a single row to delete.", type = "warning", duration = 4); return()
+    }
+    hostcol <- which(.arc_norm(names(df)) == "sitehost")
+    lbl <- if (length(hostcol)) df[[hostcol[1]]][sel] else ""
+    showModal(modalDialog(title = "Delete award?",
+      tags$p(HTML(paste0("Permanently remove this award",
+        if (length(lbl) && !is.na(lbl) && nzchar(lbl)) paste0(" (<b>", htmlEscape(lbl), "</b>)") else "",
+        " from the ArcGIS layer? This cannot be undone."))),
+      footer = tagList(modalButton("Cancel"),
+        actionButton("aw_delete_ok", "Delete", class = "btn btn-danger")),
+      easyClose = TRUE))
+  })
+  observeEvent(input$aw_delete_ok, {
+    df <- awards_rv(); sel <- input$awards_tbl_rows_selected; req(length(sel) == 1)
+    ok <- arc_delete_oid(ARC_AWARDS_URL, df[[1]][sel])
+    removeModal()
+    if (ok) {
+      awards_rv(load_awards(refresh = TRUE))
+      showNotification("Award deleted.", type = "message", duration = 4)
+    } else {
+      showNotification("Delete failed (check ArcGIS connection).", type = "error", duration = 6)
+    }
+  })
 
   # ---- PlugShare tab (click a marker → detail on the left + popup on the map) ----
   ps_selected <- reactiveVal(NULL)   # holds the clicked station_id (NULL = nothing selected yet)
