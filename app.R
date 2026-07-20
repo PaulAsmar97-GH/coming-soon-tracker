@@ -47,6 +47,13 @@ AUTH_USER <- Sys.getenv("TRACKER_USER", "INDOTtracker")
 AUTH_PASS <- Sys.getenv("TRACKER_PASS", "INDOTcomingsoon?!2026")
 `%||%` <- function(a, b) if (is.null(a) || length(a) == 0) b else a
 
+# States this tracker covers. SINGLE SOURCE OF TRUTH: used by build_base()'s filter,
+# the sidebar State checkboxes, and the Add/Edit station dropdowns. Previously the
+# sidebar built its choices from whatever states happened to exist at startup, so a
+# station added in a new state (e.g. OH) became invisible - present in the layer and
+# the log, but filtered off the map and out of the KPI counts.
+TRACKER_STATES <- c("IN", "IL", "KY", "MI", "OH")
+
 slugify <- function(x) tolower(gsub("(^-|-$)", "", gsub("[^A-Za-z0-9]+", "-", trimws(x))))
 
 # ---- Custom (user-added) stations -------------------------------------------
@@ -564,7 +571,7 @@ build_base <- function() {
       (!is.na(md$status) & grepl("Coming Soon", md$status, ignore.case = TRUE)) ~ "Coming_Soon",
     !is.na(md$nevi_creditable) & cr(md$nevi_creditable) == "N" ~ "Other_Operational",
     TRUE ~ "Other_Operational")
-  cs <- md %>% filter(state %in% c("IN","IL","KY","MI","OH"),
+  cs <- md %>% filter(state %in% TRACKER_STATES,
                       data_source %in% c("Coming_Soon","Other_Operational_ComingSoon"))
   # Stations added through this app are tagged in the LAYER (added_by_tracker = "Yes"),
   # which is what makes "New Coming-Soon" and the violet markers survive a restart.
@@ -948,7 +955,7 @@ app_sidebar <- sidebar(width = 300, title = "Filters & actions", open = "open",
   div(class = "filter-section",
     tags$label("State", class = "filter-label"),
     checkboxGroupInput("flt_state", NULL,
-      choices = sort(unique(BASE$state)), selected = sort(unique(BASE$state)))),
+      choices = TRACKER_STATES, selected = TRACKER_STATES)),
   tags$hr(),
   tags$label("Live PlugShare check", class = "filter-label"),
   actionButton("check_all", "Check all stations now", icon = icon("satellite-dish"),
@@ -1037,7 +1044,7 @@ main_ui <- page_navbar(
                       placeholder = "e.g. 123 Main St, Kokomo, IN 46901")),
           layout_columns(col_widths = c(4, 4, 4),
             selectInput("ns_state", HTML('State <span class="req">*</span>'),
-                        choices = c("IN","IL","KY","MI","OH")),
+                        choices = TRACKER_STATES),
             numericInput("ns_lat", HTML('Latitude <span class="req">*</span>'),
                          value = NA, min = -90, max = 90, step = 0.000001),
             numericInput("ns_lon", HTML('Longitude <span class="req">*</span>'),
@@ -1941,7 +1948,7 @@ server <- function(input, output, session) {
             textInput(paste0("e_name_", id), HTML('Station name <span class="req">*</span>'),
                       value = r$station_name)),
           layout_columns(col_widths = c(4, 4, 4),
-            selectInput(paste0("e_state_", id), "State", choices = c("IN","IL","KY","MI","OH"),
+            selectInput(paste0("e_state_", id), "State", choices = TRACKER_STATES,
                         selected = r$state),
             textInput(paste0("e_lat_", id), HTML('Latitude <span class="req">*</span>'), value = r$lat),
             textInput(paste0("e_lon_", id), HTML('Longitude <span class="req">*</span>'), value = r$lon)),
