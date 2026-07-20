@@ -334,8 +334,15 @@ arc_station_fields <- function(x) {
     "Coming_Soon" = "TBD", "Indiana R2 NEVI Proposals" = "TBD",
     "NEVI_Creditable_Stations" = "Y", "Tesla_Supercharger" = "N", "N")
   status <- if (ds %in% c("Coming_Soon", "Indiana R2 NEVI Proposals")) "Coming Soon" else "Operational"
+  # Confidence rides in Coming_Soon_Status, which is what BOTH apps already use to derive
+  # it. Each level gets a DISTINCT value so the edit round-trips (previously Medium and
+  # Low both wrote "Announced", so choosing Low silently reverted to Medium).
   cs_status <- if (ds == "Coming_Soon")
-    switch(g("confidence_level"), "High" = "Construction", "Medium" = "Announced", "Low" = "Announced", "") else ""
+    switch(g("confidence_level"),
+           "High" = "Constructed",   # matches the layer's existing vocabulary
+           "Medium" = "Announced",
+           "Low" = "Planned",
+           "") else ""
   network <- g("network")
   if (ds == "Tesla_Supercharger" && !grepl("tesla", tolower(network)))
     network <- if (nzchar(network)) paste0(network, " / Tesla") else "Tesla"
@@ -485,8 +492,9 @@ sync_custom_from_arcgis <- function() {
     network = g("network"), plugs = "", chargers = g("charger_count"),
     open_date = g("open_date"), notes = g("SDL_notes"), added_at = g("added_at"),
     data_source = "Coming_Soon",
-    confidence_level = ifelse(cs_status == "Construction", "High",
-                       ifelse(cs_status == "Announced", "Medium", "")),
+    confidence_level = ifelse(cs_status %in% c("Constructed", "Construction"), "High",
+                       ifelse(cs_status == "Announced", "Medium",
+                       ifelse(cs_status == "Planned", "Low", ""))),
     stringsAsFactors = FALSE)
   con <- dbConnect(SQLite(), DB_PATH); on.exit(dbDisconnect(con)); ensure_custom_table(con)
   dbExecute(con, "DELETE FROM custom_stations")
@@ -556,7 +564,8 @@ build_base <- function() {
       data_source = cs$data_source[i],
       confidence_level = if (isTRUE(cs_added[i]))
         switch(as.character(cs$coming_soon_status[i] %||% ""),
-               "Construction" = "High", "Announced" = "Medium", "") else "",
+               "Constructed" = "High", "Construction" = "High",
+               "Announced" = "Medium", "Planned" = "Low", "") else "",
       is_custom = isTRUE(cs_added[i]),
       stringsAsFactors = FALSE)
   }))
