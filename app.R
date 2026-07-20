@@ -316,6 +316,35 @@ arc_canonical_df <- function(url, canonical_cols) {
   if (is.numeric(col)) return(suppressWarnings(as.numeric(v)))
   as.character(v)
 }
+# ---- Audit log ---------------------------------------------------------------
+# Every add / edit / delete / confirm / reset appends one row to a hosted ArcGIS TABLE,
+# so there is a durable history that survives restarts — and, unlike ArcGIS editor
+# tracking, records DELETIONS (an editor-tracked row simply disappears when deleted).
+# Safe no-op until ARC_AUDIT_URL is set. Logging never blocks the user's action: a
+# failure here is reported to the console but the edit itself still succeeds.
+ARC_AUDIT_URL <- Sys.getenv("ARC_AUDIT_URL", "")
+
+arc_log <- function(action, layer = "Stations", station_name = "", address = "",
+                    field = "", old_value = "", new_value = "", details = "") {
+  if (!arc_ready() || !nzchar(ARC_AUDIT_URL)) return(invisible(FALSE))
+  tryCatch({
+    .arc_auth()
+    nz <- function(x) { x <- as.character(x %||% ""); if (is.na(x)) "" else x }
+    row <- data.frame(
+      timestamp    = as.character(Sys.time()),
+      action       = nz(action),      layer     = nz(layer),
+      station_name = nz(station_name), address  = nz(address),
+      field        = nz(field),        old_value = nz(old_value),
+      new_value    = nz(new_value),    details  = nz(details),
+      app_user     = nz(AUTH_USER),
+      stringsAsFactors = FALSE)
+    arcgislayers::add_features(arc_layer(ARC_AUDIT_URL), row)
+    invisible(TRUE)
+  }, error = function(e) {
+    message("Audit log write failed: ", conditionMessage(e)); invisible(FALSE)
+  })
+}
+
 # Map Tracker station fields (a data.frame row or named list carrying station_name,
 # address, state, network, chargers, open_date, notes, data_source, confidence_level)
 # onto the ArcGIS Stations canonical fields. Used by Add Station and Edit (a new or
@@ -1460,7 +1489,12 @@ server <- function(input, output, session) {
       arc_addr <- merged()[merged()$station_id == sid, ][1, ]$address   # mirror the edit to ArcGIS
       afield   <- unname(arc_cell_map[tfield])
       if (!is.na(afield) && !is.null(arc_addr) && !is.na(arc_addr) && nzchar(arc_addr))
+      {
         arc_update(ARC_STATIONS_URL, "address", arc_addr, setNames(list(info$value), afield))
+        old_val <- tryCatch(as.character(df[[cn]][info$row]), error = function(e) "")
+        arc_log("edit", "Stations", df$station_name[info$row], arc_addr,
+                afield, old_val, as.character(info$value), "inline table edit")
+      }
     }
   })
   observeEvent(input$refresh, { rv$track <- read_tracking() })
@@ -1673,6 +1707,10 @@ server <- function(input, output, session) {
       if (nzchar(net))   af$network       <- net
       if (nzchar(ports)) af$charger_count <- ports
       arc_update(ARC_STATIONS_URL, "address", row$address, af)
+      arc_log("confirm", "Stations", nm, row$address, "PlugShare_Operational", "", "Yes",
+              paste0("confirmed operational",
+                     if (nzchar(net))   paste0("; network: ", net) else "",
+                     if (nzchar(ports)) paste0("; ports: ", ports) else ""))
       removeModal()
       showNotification(HTML(paste0("<b>", htmlEscape(nm), "</b> confirmed Operational.<br>",
         "<span style='font-size:11px'>Details saved to the ArcGIS layer — the Scenario tool ",
@@ -1693,7 +1731,9 @@ server <- function(input, output, session) {
     observeEvent(input[[paste0("delok_", id)]], {
       row  <- merged()[merged()$station_id == id, ][1, ]
       addr <- row$address
-      arc_delete(ARC_STATIONS_URL, "address", addr)        # remove from the ArcGIS layer
+      del_ok <- arc_delete(ARC_STATIONS_URL, "address", addr)   # remove from the ArcGIS layer
+      arc_log("delete", "Stations", row$station_name, addr, details =
+              if (isTRUE(del_ok)) "deleted from layer + tracker" else "ARCGIS DELETE FAILED (local only)")
       delete_custom_station(id); delete_operational(id); api_delete_station(id)  # local + legacy
       su <- stations_rv(); stations_rv(su[su$station_id != id, , drop = FALSE])
       rv$track <- read_tracking(); removeModal()
@@ -1713,6 +1753,8 @@ server <- function(input, output, session) {
       delete_operational(id)                         # API: drop it (Scenario clears on refresh)
       arc_update(ARC_STATIONS_URL, "address", row$address,   # ArcGIS: clear the operational flag
                  list(PlugShare_Operational = "", status = "Coming Soon"))
+      arc_log("reset", "Stations", nm, row$address, "PlugShare_Operational", "Yes", "",
+              "reset to Coming Soon (confirmation withdrawn)")
       showNotification(HTML(paste0("<b>", htmlEscape(nm), "</b> reset to Coming Soon.<br>",
         "<span style='font-size:11px'>Returned to the review queue &amp; removed from the status API — ",
         "the Scenario tool drops it on its next refresh.</span>")),
@@ -1787,6 +1829,10 @@ server <- function(input, output, session) {
       f$added_at <- as.character(Sys.time())
       arc_add(ARC_STATIONS_URL, f, rec$lon, rec$lat)
     }
+    arc_log("add", if (identical(dsrc, "NEVI Awarded Sites")) "Awards" else "Stations",
+            name, addr, details = paste0("type: ", dsrc,
+              if (identical(dsrc, "Coming_Soon")) paste0("; confidence: ", conf) else "",
+              if (isTRUE(arc_ok)) "" else "; ARCGIS WRITE FAILED"))
     # NEVER fail silently: a station that didn't reach ArcGIS is lost on the next restart.
     if (arc_ready() && !isTRUE(arc_ok)) {
       showNotification(HTML(paste0(
@@ -1867,7 +1913,11 @@ server <- function(input, output, session) {
       addr0 <- if (nrow(r0)) r0$address[1] else ""
       delete_custom_station(id); delete_operational(id)   # also clear API if ever confirmed
       api_delete_station(id)                               # remove from the durable registry too
-      if (nzchar(addr0)) arc_delete(ARC_STATIONS_URL, "address", addr0)  # remove from the ArcGIS layer
+      if (nzchar(addr0)) {
+        d_ok <- arc_delete(ARC_STATIONS_URL, "address", addr0)   # remove from the ArcGIS layer
+        arc_log("delete", "Stations", nm, addr0, details =
+                if (isTRUE(d_ok)) "deleted from layer + tracker" else "ARCGIS DELETE FAILED (local only)")
+      }
       su <- stations_rv(); stations_rv(su[su$station_id != id, , drop = FALSE])
       rv$track <- read_tracking(); removeModal()
       showNotification("Station deleted.", type = "message", duration = 4)
@@ -1920,6 +1970,8 @@ server <- function(input, output, session) {
         showNotification("Name, latitude and longitude are required.", type = "error", duration = 5); return()
       }
       dsrc <- gg("e_type_"); if (!nzchar(dsrc)) dsrc <- "Coming_Soon"
+      before <- read_custom_stations()          # snapshot BEFORE the update, to diff against
+      brow <- before[before$station_id == id, ]
       f <- list(station_name = nm, state = st, lat = as.character(lat), lon = as.character(lon),
                 location_id = gg("e_psid_"), network = gg("e_net_"), plugs = gg("e_plugs_"),
                 chargers = gg("e_chg_"), open_date = gg("e_open_"), notes = gg("e_notes_"),
@@ -1930,6 +1982,16 @@ server <- function(input, output, session) {
       if (nrow(cr)) api_save_station(cr[1, , drop = FALSE])   # push the edit to the durable API
       if (nrow(cr)) arc_update(ARC_STATIONS_URL, "address", cr$address[1],  # push the edit to ArcGIS
                                arc_station_fields(cr[1, , drop = FALSE]))
+      # One audit row per field that actually changed, so the log shows what was edited.
+      if (nrow(brow) && nrow(cr)) {
+        for (k in c("station_name","state","network","plugs","chargers","open_date",
+                    "notes","data_source","confidence_level","lat","lon","location_id")) {
+          ov <- as.character(brow[[k]][1] %||% ""); nv <- as.character(cr[[k]][1] %||% "")
+          if (is.na(ov)) ov <- ""; if (is.na(nv)) nv <- ""
+          if (!identical(ov, nv))
+            arc_log("edit", "Stations", nm, cr$address[1], k, ov, nv, "edited via Edit dialog")
+        }
+      }
       # refresh this station's identity row in the live universe
       su <- stations_rv(); i <- which(su$station_id == id)
       if (length(i) == 1) {
@@ -1980,8 +2042,13 @@ server <- function(input, output, session) {
     colname <- names(df)[info$col + 1]
     if (identical(.arc_norm(colname), "objectid")) return()      # never edit the key
     oid <- df[[1]][info$row]
+    old_val <- tryCatch(as.character(df[info$row, colname]), error = function(e) "")
     ok  <- arc_update_oid(ARC_AWARDS_URL, oid, setNames(list(info$value), colname))
     if (ok) {
+      hostcol0 <- which(.arc_norm(names(df)) == "sitehost")
+      arc_log("edit", "Awards",
+              if (length(hostcol0)) as.character(df[[hostcol0[1]]][info$row]) else "",
+              "", colname, old_val, as.character(info$value), "R1 Awards inline edit")
       df[info$row, colname] <- info$value; awards_rv(df)
       showNotification(sprintf("Saved %s.", colname), type = "message", duration = 3)
     } else {
@@ -2012,6 +2079,9 @@ server <- function(input, output, session) {
     }
     fields <- vals[setdiff(AWARD_COLS, c("Longitude", "Latitude"))]   # geometry from lon/lat
     ok <- arc_add(ARC_AWARDS_URL, fields, lon, lat)
+    arc_log("add", "Awards", as.character(vals[["Site.Host"]] %||% ""),
+            as.character(vals[["Site.Address"]] %||% ""),
+            details = if (isTRUE(ok)) "award added" else "ARCGIS WRITE FAILED")
     if (ok) {
       removeModal(); awards_rv(load_awards(refresh = TRUE))
       showNotification("Award added to the ArcGIS layer.", type = "message", duration = 5)
@@ -2036,7 +2106,11 @@ server <- function(input, output, session) {
   })
   observeEvent(input$aw_delete_ok, {
     df <- awards_rv(); sel <- input$awards_tbl_rows_selected; req(length(sel) == 1)
+    hostcol1 <- which(.arc_norm(names(df)) == "sitehost")
     ok <- arc_delete_oid(ARC_AWARDS_URL, df[[1]][sel])
+    arc_log("delete", "Awards",
+            if (length(hostcol1)) as.character(df[[hostcol1[1]]][sel]) else "", "",
+            details = if (isTRUE(ok)) "award deleted" else "ARCGIS DELETE FAILED")
     removeModal()
     if (ok) {
       awards_rv(load_awards(refresh = TRUE))
