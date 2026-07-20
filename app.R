@@ -322,7 +322,8 @@ arc_canonical_df <- function(url, canonical_cols) {
 # tracking, records DELETIONS (an editor-tracked row simply disappears when deleted).
 # Safe no-op until ARC_AUDIT_URL is set. Logging never blocks the user's action: a
 # failure here is reported to the console but the edit itself still succeeds.
-ARC_AUDIT_URL <- Sys.getenv("ARC_AUDIT_URL", "")
+ARC_AUDIT_URL <- Sys.getenv("ARC_AUDIT_URL",
+  "https://services.arcgis.com/rD2ylXRs80UroD90/arcgis/rest/services/Indiana_Tracker_Audit_Log/FeatureServer/0")
 
 arc_log <- function(action, layer = "Stations", station_name = "", address = "",
                     field = "", old_value = "", new_value = "", details = "") {
@@ -1081,7 +1082,15 @@ main_ui <- page_navbar(
               "listing (the network badge, the plug types, and the number of stalls).")),
           tags$hr(),
           tags$div(class = "form-section-label", "Recently added"),
-          uiOutput("ns_recent"))))),
+          uiOutput("ns_recent"),
+          tags$hr(),
+          tags$div(class = "form-section-label",
+            "Activity log",
+            actionLink("log_refresh", tagList(bs_icon("arrow-clockwise"), " Refresh"),
+                       style = "float:right; font-size:12px; font-weight:400")),
+          tags$div(class = "muted", style = "font-size:12px; margin-bottom:6px",
+            "Every add, edit, delete and confirmation, recorded in ArcGIS."),
+          uiOutput("ns_activity"))))),
 
   nav_panel(tagList(bs_icon("award-fill"), " R1 Awards"),
     card(full_screen = TRUE,
@@ -2011,6 +2020,66 @@ server <- function(input, output, session) {
     }, ignoreInit = TRUE)
   }
   observe({ rv$track; for (cid in read_custom_stations()$station_id) wire_custom(cid) })
+
+  # ---- Activity log panel (reads the ArcGIS audit table) -------------------------
+  # Shows the most recent actions right under "Recently added", so whoever is adding
+  # stations sees the consequences of their edits in context. Reads straight from the
+  # audit TABLE in ArcGIS, so it is the same durable history everyone else sees.
+  activity_rv <- reactiveVal(NULL)
+  load_activity <- function(n = 30) {
+    if (!arc_ready() || !nzchar(ARC_AUDIT_URL)) return(NULL)
+    tryCatch({
+      .arc_auth()
+      d <- arcgislayers::arc_read(ARC_AUDIT_URL)
+      if (inherits(d, "sf")) d <- sf::st_drop_geometry(d)
+      d <- as.data.frame(d, stringsAsFactors = FALSE)
+      if (nrow(d) > 0 && "timestamp" %in% names(d))
+        d <- d[order(as.character(d$timestamp), decreasing = TRUE), , drop = FALSE]
+      utils::head(d, n)
+    }, error = function(e) {
+      message("Activity log read failed: ", conditionMessage(e)); NULL })
+  }
+  observe({ rv$track; activity_rv(load_activity()) })   # refresh after any tracker change
+  observeEvent(input$log_refresh, {
+    activity_rv(load_activity())
+    showNotification("Activity log refreshed.", type = "message", duration = 3)
+  })
+  output$ns_activity <- renderUI({
+    d <- activity_rv()
+    if (is.null(d))
+      return(div(class = "ns-empty", "Activity log not connected yet."))
+    if (nrow(d) == 0)
+      return(div(class = "ns-empty", "No activity recorded yet."))
+    act_chip <- function(a) {
+      col <- switch(tolower(a),
+                    "add" = "#2e7d32", "delete" = "#c62828", "edit" = "#1565c0",
+                    "confirm" = "#00695c", "reset" = "#ef6c00", "#546e7a")
+      tags$span(class = "ns-typechip",
+                style = paste0("background:", col, ";color:#fff"), toupper(a))
+    }
+    rows <- lapply(seq_len(nrow(d)), function(i) {
+      r <- d[i, ]
+      g <- function(k) {
+        v <- if (k %in% names(r)) r[[k]] else ""
+        if (is.null(v) || length(v) == 0 || is.na(v)) "" else as.character(v)
+      }
+      detail <- if (nzchar(g("field")))
+        paste0(g("field"), ": ",
+               if (nzchar(g("old_value"))) g("old_value") else "—", " → ",
+               if (nzchar(g("new_value"))) g("new_value") else "—")
+      else g("details")
+      tags$tr(
+        tags$td(
+          tags$div(class = "ns-tname", if (nzchar(g("station_name"))) g("station_name") else "—"),
+          tags$div(class = "ns-tmeta", act_chip(g("action")),
+                   tags$span(class = "muted", style = "margin-left:6px", detail))),
+        tags$td(class = "ns-tc", g("layer")),
+        tags$td(class = "ns-tc", substr(g("timestamp"), 1, 16)))
+    })
+    tags$table(class = "ns-table",
+      tags$thead(tags$tr(tags$th("Action"), tags$th("Layer"), tags$th("When"))),
+      tags$tbody(rows))
+  })
 
   # ---- R1 Awards editor (ArcGIS Awards layer: edit any field / add / delete) -----
   awards_rv <- reactiveVal(NULL)
