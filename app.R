@@ -278,7 +278,25 @@ arc_canonical_df <- function(url, canonical_cols) {
   df  <- as.data.frame(sf::st_drop_geometry(sfx), stringsAsFactors = FALSE)
   lut <- stats::setNames(canonical_cols, .arc_norm(canonical_cols))
   nm  <- names(df); for (i in seq_along(nm)) { k <- .arc_norm(nm[i]); if (!is.na(lut[k])) nm[i] <- lut[k] }
-  names(df) <- nm; df
+  names(df) <- nm
+  # Safety net: if a row's lat/lon attributes are blank (e.g. a point digitized in
+  # ArcGIS Pro without filling the fields), recover them from the geometry — otherwise
+  # the row silently disappears from every map and from the corridor analysis.
+  latc <- names(df)[.arc_norm(names(df)) == "latitude"]
+  lonc <- names(df)[.arc_norm(names(df)) == "longitude"]
+  if (length(latc) && length(lonc)) {
+    gap <- is.na(suppressWarnings(as.numeric(df[[latc[1]]]))) |
+           is.na(suppressWarnings(as.numeric(df[[lonc[1]]])))
+    if (any(gap)) {
+      xy <- try(sf::st_coordinates(sf::st_transform(sfx, 4326)), silent = TRUE)
+      if (!inherits(xy, "try-error") && nrow(xy) == nrow(df)) {
+        df[[latc[1]]][gap] <- xy[gap, 2]
+        df[[lonc[1]]][gap] <- xy[gap, 1]
+        message(sprintf("Recovered lat/lon from geometry for %d row(s).", sum(gap)))
+      }
+    }
+  }
+  df
 }
 # Real ArcGIS column name for a canonical name (matched normalized); NA if absent.
 .arc_col <- function(sfx, canonical) {
@@ -420,6 +438,13 @@ arc_add <- function(url, fields, lon, lat) {
     gcol <- attr(sfx, "sf_column")                       # the geometry column (must NOT be blanked)
     for (cc in setdiff(names(tmpl), c(oid, gcol))) tmpl[[cc]][1] <- NA   # blank the attributes
     for (n in names(fields)) { rc <- .arc_col(sfx, n); if (!is.na(rc)) tmpl[[rc]][1] <- .arc_coerce(fields[[n]], sfx[[rc]]) }
+    # ALWAYS populate the layer's latitude/longitude ATTRIBUTE columns from the same
+    # point used for geometry. Both apps read these attributes (they drop geometry), so
+    # a row without them is invisible on every map and excluded from corridor analysis.
+    for (cc in c("latitude", "longitude")) {
+      rc <- .arc_col(sfx, cc)
+      if (!is.na(rc)) tmpl[[rc]][1] <- .arc_coerce(if (cc == "latitude") lat else lon, sfx[[rc]])
+    }
     pt <- sf::st_transform(
       sf::st_sfc(sf::st_point(c(as.numeric(lon), as.numeric(lat))), crs = 4326),
       sf::st_crs(sfx))
@@ -429,6 +454,45 @@ arc_add <- function(url, fields, lon, lat) {
     arc_snapshot(url, refresh = TRUE)
     TRUE
   }, error = function(e) { message("ArcGIS add failed: ", conditionMessage(e)); FALSE })
+}
+
+# Rebuild the local custom-station registry FROM ARCGIS. This replaces the old Render
+# re-hydration: the layer is now the durable home, and rows tagged added_by_tracker="Yes"
+# are the stations someone added through this app. Without this, a Connect Cloud restart
+# (which wipes the container's SQLite) empties "Recently Added" and zeroes the
+# "New Coming-Soon" count even though the stations themselves are safe in ArcGIS.
+# Safe no-op if ArcGIS is off or the added_by_tracker field doesn't exist yet.
+sync_custom_from_arcgis <- function() {
+  if (!arc_ready()) return(invisible(FALSE))
+  df <- tryCatch(arc_canonical_df(ARC_STATIONS_URL, STATION_COLS),
+                 error = function(e) {
+                   message("ArcGIS custom re-hydrate failed: ", conditionMessage(e)); NULL })
+  if (is.null(df) || nrow(df) == 0) return(invisible(FALSE))
+  fc <- names(df)[.arc_norm(names(df)) == "addedbytracker"]
+  if (!length(fc)) return(invisible(FALSE))          # field not added to the layer yet
+  keep <- !is.na(df[[fc[1]]]) & toupper(trimws(as.character(df[[fc[1]]]))) == "YES"
+  sub  <- df[keep, , drop = FALSE]
+  g <- function(col) {
+    hit <- names(sub)[.arc_norm(names(sub)) == .arc_norm(col)]
+    if (length(hit)) ifelse(is.na(sub[[hit[1]]]), "", as.character(sub[[hit[1]]]))
+    else rep("", nrow(sub))
+  }
+  cs_status <- g("Coming_Soon_Status")
+  rec <- data.frame(
+    station_id = vapply(g("address"), slugify, character(1), USE.NAMES = FALSE),
+    station_name = g("station_name"), address = g("address"), state = g("state"),
+    lat = g("latitude"), lon = g("longitude"), location_id = "",
+    network = g("network"), plugs = "", chargers = g("charger_count"),
+    open_date = g("open_date"), notes = g("SDL_notes"), added_at = g("added_at"),
+    data_source = "Coming_Soon",
+    confidence_level = ifelse(cs_status == "Construction", "High",
+                       ifelse(cs_status == "Announced", "Medium", "")),
+    stringsAsFactors = FALSE)
+  con <- dbConnect(SQLite(), DB_PATH); on.exit(dbDisconnect(con)); ensure_custom_table(con)
+  dbExecute(con, "DELETE FROM custom_stations")
+  if (nrow(rec) > 0) dbAppendTable(con, "custom_stations", rec[, CUSTOM_COLS])
+  message(sprintf("Re-hydrated %d tracker-added station(s) from ArcGIS.", nrow(rec)))
+  invisible(TRUE)
 }
 
 # ---- base data from master + verifications ----------------------------------
@@ -464,6 +528,13 @@ build_base <- function() {
     TRUE ~ "Other_Operational")
   cs <- md %>% filter(state %in% c("IN","IL","KY","MI","OH"),
                       data_source %in% c("Coming_Soon","Other_Operational_ComingSoon"))
+  # Stations added through this app are tagged in the LAYER (added_by_tracker = "Yes"),
+  # which is what makes "New Coming-Soon" and the violet markers survive a restart.
+  # Previously this identity lived only in the local SQLite registry, which Connect
+  # Cloud wipes. Falls back to FALSE if the field hasn't been added to the layer yet.
+  cs_added <- if ("added_by_tracker" %in% names(cs))
+    !is.na(cs$added_by_tracker) & toupper(trimws(as.character(cs$added_by_tracker))) == "YES"
+  else rep(FALSE, nrow(cs))
   gv <- function(vi, col) if (!is.na(vi)) VERIF[[col]][vi] else ""
   master_df <- do.call(rbind, lapply(seq_len(nrow(cs)), function(i) {
     a <- cs$address[i]; vi <- verif_idx(a); vid <- gv(vi, "id")
@@ -482,7 +553,11 @@ build_base <- function() {
       plugs = gv(vi, "plugs"), chargers = gv(vi, "chargers"), notes = gv(vi, "notes"),
       open_date = if ("open_date" %in% names(cs)) as.character(cs$open_date[i]) else "",
       verified = if (!is.na(vi)) "Yes" else "",
-      data_source = cs$data_source[i], confidence_level = "", is_custom = FALSE,
+      data_source = cs$data_source[i],
+      confidence_level = if (isTRUE(cs_added[i]))
+        switch(as.character(cs$coming_soon_status[i] %||% ""),
+               "Construction" = "High", "Announced" = "Medium", "") else "",
+      is_custom = isTRUE(cs_added[i]),
       stringsAsFactors = FALSE)
   }))
   # Fold in any user-added (custom) stations so they are first-class members.
@@ -493,7 +568,8 @@ build_base <- function() {
   }
   master_df
 }
-sync_custom_from_api()   # re-hydrate local custom stations from the durable API first
+sync_custom_from_api()      # legacy Render re-hydrate (no-op once STATUS_API_URL is unset)
+sync_custom_from_arcgis()   # durable re-hydrate from the ArcGIS layer (the real source now)
 BASE <- build_base()
 
 # ---- SQLite store -----------------------------------------------------------
@@ -1689,13 +1765,27 @@ server <- function(input, output, session) {
                    error = function(e) { ns_msg(list(type = "err",
                      text = paste("Save failed:", htmlEscape(conditionMessage(e))))); FALSE })
     if (!ok) return()
-    api_save_station(rec)   # durable copy on the Render disk (survives restarts)
+    api_save_station(rec)   # legacy Render copy (a no-op once STATUS_API_URL is unset)
     # Route to the correct ArcGIS layer: NEVI Awarded sites -> Awards layer (where
-    # Scenario reads them); every other type -> Stations layer.
-    if (identical(dsrc, "NEVI Awarded Sites"))
+    # Scenario reads them); every other type -> Stations layer. Station rows are tagged
+    # added_by_tracker so the "added here" identity lives in the LAYER and survives the
+    # container restarts that wipe the local SQLite.
+    arc_ok <- if (identical(dsrc, "NEVI Awarded Sites")) {
       arc_add(ARC_AWARDS_URL, arc_award_fields(rec), rec$lon, rec$lat)
-    else
-      arc_add(ARC_STATIONS_URL, arc_station_fields(rec), rec$lon, rec$lat)
+    } else {
+      f <- arc_station_fields(rec)
+      f$added_by_tracker <- "Yes"
+      f$added_at <- as.character(Sys.time())
+      arc_add(ARC_STATIONS_URL, f, rec$lon, rec$lat)
+    }
+    # NEVER fail silently: a station that didn't reach ArcGIS is lost on the next restart.
+    if (arc_ready() && !isTRUE(arc_ok)) {
+      showNotification(HTML(paste0(
+        "<b>Saved locally, but the ArcGIS write FAILED.</b><br>",
+        "<span style='font-size:11px'>This station is <b>not</b> in the shared layer and ",
+        "will be lost when the app restarts. Check the ArcGIS connection, then delete and ",
+        "re-add it.</span>")), type = "error", duration = NULL)
+    }
     # Coming Soon customs join the live map/review universe; other types are passthrough.
     brow <- custom_to_base(rec)
     if (!is.null(brow)) {
