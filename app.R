@@ -389,9 +389,15 @@ arc_station_fields <- function(x) {
   network <- g("network")
   if (ds == "Tesla_Supercharger" && !grepl("tesla", tolower(network)))
     network <- if (nzchar(network)) paste0(network, " / Tesla") else "Tesla"
+  # plugshare_id makes the PlugShare link DURABLE. Without it the id lived only in the
+  # container-local SQLite, so after a restart a tracker-added station came back with no
+  # PlugShare link: it showed as "Not on PlugShare" and was skipped by the live check
+  # (run_checks only processes rows with a location_id). arc_add/arc_update silently drop
+  # fields the layer does not have, so this is a safe no-op until the field is created.
   out <- list(station_name = g("station_name"), address = g("address"), state = g("state"),
               network = network, status = status, NEVI_creditable = nevi,
-              Coming_Soon_Status = cs_status, open_date = g("open_date"), SDL_notes = g("notes"))
+              Coming_Soon_Status = cs_status, open_date = g("open_date"), SDL_notes = g("notes"),
+              plugshare_id = g("location_id"))
   ch <- suppressWarnings(as.integer(g("chargers")))
   if (!is.na(ch)) out$charger_count <- ch
   out
@@ -540,7 +546,9 @@ sync_custom_from_arcgis <- function() {
   rec <- data.frame(
     station_id = vapply(g("address"), slugify, character(1), USE.NAMES = FALSE),
     station_name = g("station_name"), address = g("address"), state = g("state"),
-    lat = g("latitude"), lon = g("longitude"), location_id = "",
+    # Read the PlugShare id back from the layer (blank if the field is absent), so the
+    # link and the automatic PlugShare check survive a Connect Cloud restart.
+    lat = g("latitude"), lon = g("longitude"), location_id = g("plugshare_id"),
     network = g("network"), plugs = "", chargers = g("charger_count"),
     open_date = g("open_date"), notes = g("SDL_notes"), added_at = g("added_at"),
     # Preserve the station's REAL type. This used to hardcode Coming_Soon, so after a
