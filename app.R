@@ -120,13 +120,14 @@ seed_tracking <- function(rec) {
 # Map a custom_stations data.frame onto the BASE column layout used everywhere else.
 custom_to_base <- function(cu) {
   if (is.null(cu) || nrow(cu) == 0) return(NULL)
-  # Only Coming Soon customs belong on the Tracker's map/review/live-check flow. Other
-  # types (NEVI Awarded, etc.) are data-entry passthrough to the Scenario tool — they
-  # stay in the registry (managed via the Recently Added table) but skip this universe.
+  # Stations added through this app appear in the Tracker REGARDLESS of type.
+  # Previously only Coming_Soon customs survived this function, so a station added
+  # as NEVI Creditable saved correctly to ArcGIS and showed up in the Scenario tool
+  # but was invisible in the Tracker that created it - indistinguishable from data
+  # loss to the person who entered it (INDOT review, Aug 2026).
   ds0 <- ifelse(is.na(cu$data_source) | cu$data_source == "", "Coming_Soon",
                 as.character(cu$data_source))
-  cu  <- cu[ds0 == "Coming_Soon", , drop = FALSE]
-  if (nrow(cu) == 0) return(NULL)
+  is_cs <- ds0 == "Coming_Soon"
   nz  <- function(x) ifelse(is.na(x), "", as.character(x))
   loc <- trimws(nz(cu$location_id))
   data.frame(
@@ -135,10 +136,15 @@ custom_to_base <- function(cu) {
     lat = suppressWarnings(as.numeric(cu$lat)), lon = suppressWarnings(as.numeric(cu$lon)),
     location_id = loc,
     plugshare_url = ifelse(nzchar(loc), paste0("https://www.plugshare.com/location/", loc), ""),
-    ps_status = "Coming Soon", operational = "", master_operational = FALSE,
+    # Non-Coming-Soon types are operational by definition: seed them Operational so
+    # they render correctly AND never enter the PlugShare review queue (run_checks
+    # only flags rows whose current status is Coming Soon).
+    ps_status = ifelse(is_cs, "Coming Soon", "Operational"),
+    operational = ifelse(is_cs, "", "Yes"),
+    master_operational = !is_cs,
     network = nz(cu$network), plugs = nz(cu$plugs), chargers = nz(cu$chargers),
     notes = nz(cu$notes), open_date = nz(cu$open_date), verified = "",
-    data_source = nz(cu$data_source), confidence_level = nz(cu$confidence_level), is_custom = TRUE,
+    data_source = ds0, confidence_level = nz(cu$confidence_level), is_custom = TRUE,
     stringsAsFactors = FALSE)
 }
 
@@ -522,13 +528,24 @@ sync_custom_from_arcgis <- function() {
     else rep("", nrow(sub))
   }
   cs_status <- g("Coming_Soon_Status")
+  # Mirror build_base()'s classification so the registry agrees with the map.
+  .cr <- function(x) toupper(trimws(x))
+  nevi_cr <- .cr(g("NEVI_creditable")); st_txt <- g("status")
+  net_txt <- g("network");              ps_op   <- .cr(g("PlugShare_Operational"))
+  arc_ds <- ifelse(ps_op == "YES", "Other_Operational_ComingSoon",
+            ifelse(nevi_cr == "Y", "NEVI_Creditable_Stations",
+            ifelse(grepl("Tesla", net_txt, ignore.case = TRUE), "Tesla_Supercharger",
+            ifelse(nevi_cr == "TBD" | grepl("Coming Soon", st_txt, ignore.case = TRUE),
+                   "Coming_Soon", "Other_Operational"))))
   rec <- data.frame(
     station_id = vapply(g("address"), slugify, character(1), USE.NAMES = FALSE),
     station_name = g("station_name"), address = g("address"), state = g("state"),
     lat = g("latitude"), lon = g("longitude"), location_id = "",
     network = g("network"), plugs = "", chargers = g("charger_count"),
     open_date = g("open_date"), notes = g("SDL_notes"), added_at = g("added_at"),
-    data_source = "Coming_Soon",
+    # Preserve the station's REAL type. This used to hardcode Coming_Soon, so after a
+    # restart every tracker-added station came back mislabelled as Coming Soon.
+    data_source = arc_ds,
     confidence_level = ifelse(cs_status %in% c("Constructed", "Construction"), "High",
                        ifelse(cs_status == "Announced", "Medium",
                        ifelse(cs_status == "Planned", "Low", ""))),
@@ -537,6 +554,38 @@ sync_custom_from_arcgis <- function() {
   dbExecute(con, "DELETE FROM custom_stations")
   if (nrow(rec) > 0) dbAppendTable(con, "custom_stations", rec[, CUSTOM_COLS])
   message(sprintf("Re-hydrated %d tracker-added station(s) from ArcGIS.", nrow(rec)))
+  invisible(TRUE)
+}
+
+# Re-hydrate OPERATIONAL confirmations FROM ARCGIS. Confirming a station writes
+# PlugShare_Operational="Yes" to the layer (durable) AND flips the row in the local
+# SQLite (ephemeral - Connect Cloud wipes it on every restart). The old re-hydration
+# read the Render status API, which is retired, so after the ArcGIS migration nothing
+# restored the confirmations: every restart the Tracker forgot them and the PlugShare
+# check re-flagged the same stations for review, even though the layer and the
+# Scenario tool both had them right. This closes that gap.
+sync_operational_from_arcgis <- function() {
+  if (!arc_ready()) return(invisible(FALSE))
+  df <- tryCatch(arc_canonical_df(ARC_STATIONS_URL, STATION_COLS),
+                 error = function(e) {
+                   message("ArcGIS operational re-hydrate failed: ", conditionMessage(e)); NULL })
+  if (is.null(df) || nrow(df) == 0) return(invisible(FALSE))
+  oc <- names(df)[.arc_norm(names(df)) == "plugshareoperational"]
+  ac <- names(df)[.arc_norm(names(df)) == "address"]
+  if (!length(oc) || !length(ac)) return(invisible(FALSE))
+  keep <- !is.na(df[[oc[1]]]) & toupper(trimws(as.character(df[[oc[1]]]))) == "YES"
+  addrs <- as.character(df[[ac[1]]][keep])
+  addrs <- addrs[!is.na(addrs) & nzchar(trimws(addrs))]
+  if (!length(addrs)) return(invisible(FALSE))
+  con <- dbConnect(SQLite(), DB_PATH); on.exit(dbDisconnect(con))
+  n <- 0L
+  for (a in addrs) {
+    n <- n + dbExecute(con,
+      "UPDATE tracking SET ps_status='Operational (confirmed)', operational='Yes',
+              review_flag='', review_at='' WHERE station_id = ?",
+      params = list(slugify(a)))
+  }
+  message(sprintf("Re-hydrated %d operational confirmation(s) from ArcGIS.", n))
   invisible(TRUE)
 }
 
@@ -648,7 +697,8 @@ init_db <- function(base) {
   }
 }
 init_db(BASE)
-sync_operational_from_api()   # re-hydrate confirmations so the Tracker matches the API
+sync_operational_from_api()      # legacy Render path (no-op once STATUS_API_URL is unset)
+sync_operational_from_arcgis()   # durable re-hydrate of confirmations from the ArcGIS layer
 read_tracking <- function() {
   con <- dbConnect(SQLite(), DB_PATH); on.exit(dbDisconnect(con)); dbReadTable(con, "tracking")
 }
