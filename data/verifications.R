@@ -10,7 +10,11 @@ VERIF_DATE <- "2026-06-05"
 VERIF_BY   <- "Abdirashid M. Dahir"
 
 .rows <- rbind(
-c("7970 S Energy Drive","181552","Under Repair","Under Repair","EV Connect (non-networked)","CCS1, J-1772","6","60-125 kW","85","V2G prototype demo site (BIC); DCFC for internal testing, not regularly public; recent reviews report all ports broken."),
+# 7970 S Energy Drive (Battery Innovation Center) removed 2026-09-10: promoted to NEVI
+# creditable in the ArcGIS stations layer, so it no longer falls within the scope of this
+# tracker (build_base filters to Coming_Soon / Other_Operational_ComingSoon only).
+# The prior entry described PlugShare 181552 (EV Connect V2G demo, 60-125 kW, CCS1/J-1772),
+# superseded by PlugShare 2015377 (TurnOnGreen, CCS1 4 x 240 kW + NACS 3 x 240 kW).
 c("16502 IN-63","1090483","Coming Soon","No","Total Energy Solutions (non-networked)","CCS1","1","200 (announced)","0","Still Coming Soon on PlugShare. GOEVIN funded, due 12/31/2026."),
 c("2964 W 100 N","","Not found on PlugShare","Not found","","","","","","Not listed on PlugShare as of 2026-06-05 (US-31/US-24, Peru)."),
 c("2050 E Blue Lick","1156629","Coming Soon","No","Non-networked","CCS1","1","","","Coming Soon on PlugShare. Permit: install electric charging stations."),
