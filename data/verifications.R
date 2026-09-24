@@ -18,7 +18,6 @@ VERIF_BY   <- "Abdirashid M. Dahir"
 c("16502 IN-63","1090483","Coming Soon","No","Total Energy Solutions (non-networked)","CCS1","1","200 (announced)","0","Still Coming Soon on PlugShare. GOEVIN funded, due 12/31/2026."),
 c("2964 W 100 N","","Not found on PlugShare","Not found","","","","","","Not listed on PlugShare as of 2026-06-05 (US-31/US-24, Peru)."),
 c("2050 E Blue Lick","1156629","Coming Soon","No","Non-networked","CCS1","1","","","Coming Soon on PlugShare. Permit: install electric charging stations."),
-c("904 IN-229","636413","Coming Soon","No","Non-networked","CCS1","2","","","Coming Soon on PlugShare. Gas station."),
 c("620 Morton Ave","1090471","Coming Soon","No","Red E Charge","CCS1","1","200 (announced)","1","Future Red E Charge site, GOEVIN funds, due 12/31/2026."),
 c("1902 Willow St","1090477","Coming Soon","No","Red E Charge","CCS1","1","200 (announced)","","Future Red E Charge site, GOEVIN funds, due 12/31/2026."),
 c("5071 Preston Hwy","","Not found on PlugShare","Not found","","","","","","Not listed on PlugShare as of 2026-06-05."),

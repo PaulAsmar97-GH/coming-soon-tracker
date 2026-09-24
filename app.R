@@ -257,12 +257,22 @@ arc_ready <- function() {
     nzchar(Sys.getenv("ARC_CLIENT_ID"))
 }
 .arc_authed <- FALSE
-.arc_auth <- function() {
-  if (.arc_authed) return(invisible(TRUE))
-  arcgisutils::set_arc_token(arcgisutils::auth_client(
+.arc_token_exp <- 0
+# The OAuth app token lives only 2 HOURS and has no refresh token. Authenticating once per
+# process (the old behaviour) meant that after 2 h every ArcGIS write - edits, adds and the
+# audit log - silently failed until the container restarted (Scott, Sep 2026: port edit
+# lost; "ArcGIS write FAILED" on Add Station). Re-authenticate whenever the token is within
+# 5 minutes of expiry. Cheap when valid: a single time comparison.
+.arc_auth <- function(force = FALSE) {
+  if (!force && .arc_authed && as.numeric(Sys.time()) < .arc_token_exp - 300)
+    return(invisible(TRUE))
+  tok <- arcgisutils::auth_client(
     client = Sys.getenv("ARC_CLIENT_ID"),
     secret = Sys.getenv("ARC_CLIENT_SECRET"),
-    host   = ARC_PORTAL))
+    host   = ARC_PORTAL)
+  arcgisutils::set_arc_token(tok)
+  exp <- suppressWarnings(as.numeric(tok$expires_at))
+  .arc_token_exp <<- if (length(exp) && !is.na(exp)) exp else as.numeric(Sys.time()) + 3600
   .arc_authed <<- TRUE
   invisible(TRUE)
 }
@@ -273,7 +283,8 @@ arc_ready <- function() {
 .arc_lyr_cache  <- new.env(parent = emptyenv())
 .arc_snap_cache <- new.env(parent = emptyenv())
 arc_layer <- function(url) {
-  if (is.null(.arc_lyr_cache[[url]])) { .arc_auth(); .arc_lyr_cache[[url]] <- arcgislayers::arc_open(url) }
+  .arc_auth()   # renews an expiring token before every write (see .arc_auth)
+  if (is.null(.arc_lyr_cache[[url]])) .arc_lyr_cache[[url]] <- arcgislayers::arc_open(url)
   .arc_lyr_cache[[url]]
 }
 arc_snapshot <- function(url, refresh = FALSE) {
@@ -1564,10 +1575,19 @@ server <- function(input, output, session) {
       afield   <- unname(arc_cell_map[tfield])
       if (!is.na(afield) && !is.null(arc_addr) && !is.na(arc_addr) && nzchar(arc_addr))
       {
-        arc_update(ARC_STATIONS_URL, "address", arc_addr, setNames(list(info$value), afield))
+        ok <- arc_update(ARC_STATIONS_URL, "address", arc_addr, setNames(list(info$value), afield))
         old_val <- tryCatch(as.character(df[[cn]][info$row]), error = function(e) "")
         arc_log("edit", "Stations", df$station_name[info$row], arc_addr,
-                afield, old_val, as.character(info$value), "inline table edit")
+                afield, old_val, as.character(info$value),
+                if (isTRUE(ok)) "inline table edit" else "inline table edit; ARCGIS WRITE FAILED")
+        # NEVER fail silently: the edit shows here (local copy) but the Scenario tool reads
+        # ArcGIS, so a failed write means the two tools disagree.
+        if (arc_ready() && !isTRUE(ok))
+          showNotification(HTML(paste0(
+            "<b>Edit saved here, but NOT in ArcGIS.</b><br>",
+            "<span style='font-size:11px'>The Scenario tool will not see this change. ",
+            "Please retry the edit; if it fails again, contact the tool administrator.</span>")),
+            type = "error", duration = NULL)
       }
     }
   })
