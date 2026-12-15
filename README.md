@@ -31,6 +31,7 @@ An R Shiny app (bslib) for INDOT and HNTB staff. It does five things:
 | `changes/` | One dated script per data change made with the tools: the record |
 | `.github/copilot-instructions.md` | Rules GitHub Copilot follows in this repository |
 | `.github/skills/` | Copilot skills: `/find-indiana-station`, `/add-indiana-station`, `/update-indiana-station`, `/remove-indiana-station`, `/bulk-update-indiana-stations` and `/deploy-indiana-tracker` |
+| `DEVELOPMENT_CONTEXT.md` | How and why the app was built: timeline, design decisions, points that took time |
 
 ## Settings (never committed)
 

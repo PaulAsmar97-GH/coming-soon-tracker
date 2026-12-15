@@ -8,6 +8,7 @@
   ArcGIS Online (organization `hntbcorp.maps.arcgis.com`). This app reads and writes them. The Indiana
   NEVI Scenario tool (repository `indiana-nevi-tool`) reads the same Stations and Awards layers.
 - Full documentation: `IN_NEVI_Technical_Handover.pdf` in the project's handover folder.
+- How and why it was built: `DEVELOPMENT_CONTEXT.md`. Read it before a larger change.
 
 ## Files
 - `app.R`: the whole app (about 2,400 lines). Key landmarks, found by name:
