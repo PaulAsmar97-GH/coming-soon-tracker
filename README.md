@@ -51,7 +51,7 @@ click Confirm, Add or Delete when you mean it.
 ## Change station data with GitHub Copilot
 
 1. Open this folder in VS Code, then open Copilot Chat in Agent mode.
-2. Type `/update-indiana-station`, or just describe the change. For example: *"Pilot Travel Center in Lebanon
-   IN is open on PlugShare with 4 ports. Confirm it."*
+2. Type `/update-indiana-station`, or just describe the change. For example: *"Pilot Travel Center #35 at 6424 Brick Rd,
+   South Bend is open on PlugShare with 4 ports. Confirm it."*
 3. Copilot finds the station, writes a dated script in `changes/` and shows you a dry run.
 4. Nothing changes until you say yes.

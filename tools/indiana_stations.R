@@ -6,7 +6,7 @@
 #
 # From the repository folder, start R (type R.exe in the VS Code terminal), then:
 #   source("tools/indiana_stations.R")
-#   ins_find("Pilot Lebanon")                       # search; shows ObjectId and Scenario category
+#   ins_find("Pilot South Bend")                    # search; shows ObjectId and Scenario category
 #   ins_show(57)                                    # every field of one row
 #   ins_update(57, status = "Operational")          # DRY RUN: shows now -> after, changes nothing
 #   ins_update(57, status = "Operational", apply = TRUE, reason = "Open on PlugShare, 15 Jan 2027")
@@ -223,7 +223,16 @@ ins_update <- function(objectid, ..., layer = "stations", apply = FALSE, reason 
 }
 
 ins_confirm_open <- function(objectid, network = NULL, ports = NULL, apply = FALSE,
-                             reason = "confirmed operational on PlugShare") {
+                             reason = "confirmed operational on PlugShare", force = FALSE) {
+  # Confirming only makes sense for a Coming Soon station: on any other station the flag below would move it
+  # into "opened since Coming Soon" (rule 1). Stop unless the caller says force = TRUE.
+  st <- .ins_attr(ins_read("stations")); oid <- .ins_oid(st)
+  r <- st[as.integer(st[[oid]]) == as.integer(objectid), , drop = FALSE]
+  if (!nrow(r)) stop("No stations row with ObjectId ", objectid, ". Use ins_find() to look it up.")
+  cat_now <- ins_category(r)
+  if (!cat_now %in% c("Coming_Soon", "Other_Operational_ComingSoon") && !isTRUE(force))
+    stop("ObjectId ", objectid, " is not a Coming Soon station (category ", cat_now, "). Confirming it would ",
+         "move it to Other_Operational_ComingSoon. Use ins_update() for other changes, or force = TRUE if intended.")
   f <- list(PlugShare_Operational = "Yes", status = "Operational")   # what the Tracker's Confirm writes
   if (!is.null(network)) f$network <- network
   if (!is.null(ports))   f$charger_count <- ports

@@ -1,6 +1,6 @@
 ---
 name: update-indiana-station
-description: Use when asked to change, correct, reclassify, move or confirm-as-open an existing Indiana NEVI station or Round 1 award in ArcGIS Online, for example "Pilot Lebanon is now open with 4 ports" or "mark Kroger Bloomington as NEVI creditable".
+description: Use when asked to change, correct, reclassify, move or confirm-as-open an existing Indiana NEVI station or Round 1 award in ArcGIS Online, for example "Pilot #35 South Bend is now open with 4 ports" or "mark <station> as NEVI creditable".
 ---
 
 # Update an Indiana station or award
@@ -12,7 +12,8 @@ ask which ObjectId. Never pick by name alone.
 ## 2. Write the change script
 Create `changes/YYYY-MM-DD_<short-name>.R`. Use one call per station.
 
-- **The station has opened** (it was Coming Soon). This is what the Tracker's Confirm button does:
+- **The station has opened** (it was Coming Soon). This is what the Tracker's Confirm button does. It refuses a
+  station that is not Coming Soon: for those, change the fields with `ins_update()` instead.
   ```r
   ins_confirm_open(<ObjectId>, network = "<network>", ports = 4, apply = APPLY, reason = REASON)
   ```

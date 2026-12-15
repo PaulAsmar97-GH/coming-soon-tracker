@@ -47,13 +47,13 @@
 
 ## How a data change script looks
 ```r
-# changes/2027-01-15_confirm-pilot-lebanon.R
+# changes/2027-01-15_confirm-pilot-south-bend.R
 source("tools/indiana_stations.R")
 APPLY  <- FALSE     # set TRUE only after the user has checked the dry run
-REASON <- "Open on PlugShare (location 1234567), checked 15 Jan 2027"
-ins_confirm_open(64, ports = 4, apply = APPLY, reason = REASON)
+REASON <- "Open on PlugShare (location <id>), checked <date>"
+ins_confirm_open(26, ports = 4, apply = APPLY, reason = REASON)   # 26 = Pilot #35, South Bend (Coming Soon)
 ```
-Run it with `Rscript changes/2027-01-15_confirm-pilot-lebanon.R`. After it is applied, users reload the
+Run it with `Rscript changes/2027-01-15_confirm-pilot-south-bend.R`. After it is applied, users reload the
 Tracker and the Scenario tool to see the change: each reads ArcGIS when a session starts.
 
 ## Which fields put a station in which Scenario category
