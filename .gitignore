@@ -32,3 +32,6 @@ ocr_*.R
 # ---- OS noise ----
 .DS_Store
 Thumbs.db
+
+# ---- Backups written by tools/indiana_stations.R (contain live data; keep them out of git) ----
+backups/
