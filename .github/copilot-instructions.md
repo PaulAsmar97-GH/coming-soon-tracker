@@ -70,6 +70,6 @@ The rules below are checked in order, and the first match wins (`ins_category()`
 
 For a Coming Soon station, write `Coming_Soon_Status` as exactly `Constructed` (High confidence),
 `Announced` (Medium) or `Planned` (Low). The Scenario tool scores any other text, even "Announced - NEVI",
-as Low (known issue K13).
+as Low.
 
 Only stations in IN, IL, KY, MI or OH appear in the Tracker (`TRACKER_STATES`).
